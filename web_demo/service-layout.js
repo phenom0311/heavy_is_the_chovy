@@ -19,12 +19,16 @@ document.addEventListener('DOMContentLoaded', () => {
   heading.querySelector('.service-actions').prepend(exportButton);
   main.before(heading);
   const camera=document.createElement('section');camera.className='service-camera card';
-  camera.innerHTML='<div class="service-card-heading"><h3>시선 추적 화면</h3><span>정면 웹캠</span></div>';
+  camera.innerHTML='<div class="service-card-heading"><h3>시선 추적 화면</h3><span id="sourceBadge">정면 웹캠</span></div>';
   camera.append($('.stage'));
   const cameraSettings=document.createElement('div');cameraSettings.className='service-camera-settings';
-  cameraSettings.append($('#srcSel').closest('label'),$('#fileIn'),$('#modeSel').closest('label'));
-  camera.append(cameraSettings);
+  cameraSettings.append($('#srcSel').closest('label'),$('#modeSel').closest('label'));
+  camera.append(cameraSettings,$('#filePanel'));
   const caption=document.createElement('p');caption.className='service-caption';caption.textContent='카메라를 켜고 제품 구역을 바라보세요. 기본 시선 방향으로 바로 집계하며, 잘 맞지 않을 때만 시선 보정을 사용하세요.';camera.append(caption);
+  camera.querySelector('#srcSel').addEventListener('change',()=>{
+    const file=$('#srcSel').value==='file';$('#sourceBadge').textContent=file?'첨부 영상':'정면 웹캠';
+    caption.textContent=file?'영상을 첨부한 뒤 상단의 영상 분석 시작을 누르세요. 1배속으로 한 번 분석하며, 끝난 뒤 결과를 CSV로 저장할 수 있습니다.':'카메라를 켜고 제품 구역을 바라보세요. 기본 시선 방향으로 바로 집계하며, 잘 맞지 않을 때만 시선 보정을 사용하세요.';
+  });
   const live=document.createElement('section');live.id='service-live';live.className='service-page service-live';
   live.append(cards.totals,cards.people,cards.alerts);
   const customers=document.createElement('section');customers.id='service-customers';customers.className='service-page';customers.hidden=true;
@@ -51,7 +55,7 @@ document.addEventListener('DOMContentLoaded', () => {
   });
   const renderCustomer=detail=>{
     const person=[...detail.people].sort((a,b)=>Number(b.stay)-Number(a.stay))[0];
-    const status=$('#customerStatus');status.textContent=detail.running?(person?'관찰 중':'얼굴 대기'):'카메라 꺼짐';status.classList.toggle('is-live',detail.running&&!!person);
+    const status=$('#customerStatus');status.textContent=detail.running?(person?'관찰 중':'얼굴 대기'):(detail.source?.type==='file'?'영상 분석 종료':'카메라 꺼짐');status.classList.toggle('is-live',detail.running&&!!person);
     if(person) $('#customerStay').textContent=person.stay+'초';
     if(person) lastStay=person.stay;
     $('#customerCurrent').textContent=detail.running?(person?person.current:'얼굴 대기'):'관찰 종료';
@@ -65,13 +69,17 @@ document.addEventListener('DOMContentLoaded', () => {
       const track=document.createElement('div');track.className='service-product-track';const fill=document.createElement('div');fill.style.width=share+'%';fill.style.background=p.color;track.append(fill);row.append(heading,track);return row;
     }));
     $('#customerSummary').textContent=total?`가장 오래 본 제품은 ${products[0].name} · ${products[0].seconds.toFixed(1)}초입니다.`:'제품을 바라보면 관찰 기록이 여기에 쌓입니다.';
-    latestReport=BoothReport.buildReport({products,stay:lastStay,observedAt:lastObservedAt});
+    latestReport=BoothReport.buildReport({products,stay:lastStay,observedAt:lastObservedAt,source:detail.source});
     exportButton.disabled=!latestReport.products.length;
     exportButton.title=exportButton.disabled?'응시 기록이 생기면 다운로드할 수 있습니다.':'관측 수치·자연어 요약·개선 제안을 CSV로 저장합니다.';
     $('#insightSummary').replaceChildren(...(latestReport.summary.length?latestReport.summary:['응시 기록이 쌓이면 관측 요약을 표시합니다.']).map(text=>{const p=document.createElement('p');p.textContent=text;return p;}));
     $('#insightRecommendations').replaceChildren(...latestReport.recommendations.map(r=>{const li=document.createElement('li');const text=document.createElement('p'),basis=document.createElement('small');text.textContent=r.text;basis.textContent='근거: '+r.basis;li.append(text,basis);return li;}));
   };
   document.addEventListener('booth-observation',event=>{lastObservedAt=new Date().toISOString();renderCustomer(event.detail);});
+  document.addEventListener('booth-session-reset',()=>{
+    lastStay=null;lastObservedAt='';exportStatus.textContent='';$('#customerStay').textContent='0초';
+    renderCustomer({running:false,people:[],products:[]});
+  });
   const settings=document.createElement('section');settings.id='service-settings';settings.className='service-page service-settings';settings.hidden=true;
   const group=(title,nodes,open=false)=>{const d=document.createElement('details');d.className='service-group';d.open=open;const summary=document.createElement('summary');summary.textContent=title;d.append(summary,...nodes);return d;};
   const calibrationRow=$('#quadCalBtn').closest('.row');

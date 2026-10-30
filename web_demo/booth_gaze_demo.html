@@ -63,7 +63,12 @@ table{width:100%;border-collapse:collapse;font-size:12px}td,th{border-bottom:1px
     <div class="row" style="margin-top:8px">
       <button class="primary" id="startBtn">카메라 시작</button>
       <label class="small">입력 <select id="srcSel"><option value="cam">웹캠</option><option value="file">영상 파일</option></select></label>
-      <input type="file" id="fileIn" accept="video/*" style="display:none">
+      <div id="filePanel" class="video-upload-panel" hidden>
+        <label for="fileIn">분석할 영상 첨부</label><input type="file" id="fileIn" accept="video/*">
+        <p class="small">얼굴과 눈이 보이는 영상을 선택하세요. 브라우저에서 재생하며 분석하고, 새 영상 분석은 별도 기록으로 시작합니다.</p>
+        <progress id="fileProgress" value="0" max="1" aria-label="영상 분석 진행률"></progress>
+        <p id="fileStatus" class="small" role="status">영상을 선택하세요. MP4·WebM 등 브라우저에서 재생 가능한 파일을 지원합니다.</p>
+      </div>
       <label class="small">모드 <select id="modeSel">
         <option value="b3d">3D 부스 모드 (가운데 카메라 기준, 실물 제품 위치로 판정)</option>
         <option value="quad" selected>4분할 제품 모드 (바라보는 구역의 제품으로 집계)</option>
@@ -315,17 +320,46 @@ async function init(){
   catch(e){ landmarker = await FaceLandmarker.createFromOptions(fs, opts("CPU")); loadLog.push("CPU로 실행"); }
   $("#loadLog").textContent = loadLog.join("\n");
 }
-$("#srcSel").onchange = () => { if($("#srcSel").value==="file") $("#fileIn").click(); };
 let starting = false, loopRaf = 0, fileUrl = null;
+let analysisSource={type:'cam',name:''},filePosition=0,lastVideoTime=0;
+function syncInputUi(){
+  const file=$("#srcSel").value==='file';
+  $("#filePanel").hidden=!file;
+  if(!running) $("#startBtn").textContent=file?'영상 분석 시작':'카메라 시작';
+  $("#quadCalBtn").disabled=file;
+  $("#quadCalBtn").title=file?'녹화 영상은 기본 시선 판별을 사용합니다.':'필요할 때 시선을 보정합니다.';
+}
+$("#srcSel").onchange=()=>{if(running) stopCamera();syncInputUi();};
+$("#fileIn").onchange=()=>{
+  if(running) stopCamera();
+  $("#fileProgress").value=0;
+  const file=$("#fileIn").files[0];
+  $("#fileStatus").textContent=file?`${file.name} · 준비됨 · 상단의 영상 분석 시작을 누르세요.`:'영상을 선택하세요.';
+};
+function updateFileProgress(label='분석 중'){
+  const duration=Number.isFinite(video.duration)?video.duration:0;
+  $("#fileProgress").value=duration?Math.min(1,filePosition/duration):0;
+  $("#fileStatus").textContent=`${analysisSource.name} · ${label} · ${filePosition.toFixed(1)} / ${duration.toFixed(1)}초`;
+}
+function trackStay(t,now){return analysisSource.type==='file'?Math.max(0,filePosition-(t.firstMediaTime??filePosition)):(now-t.firstSeen)/1000;}
+function resetObservation(){
+  tracks=[];totals={};crmRows.length=0;nextTrackId=1;quadHist=[];spoken=null;cand=null;candSince=0;
+  quadModel=null;quadCal=null;calibrating=null;validating=null;lensCal=null;distCal=null;
+  $("#quadInfo").textContent='기본 시선 판별 · 보정 없이 시작';
+  $("#alerts").textContent='알림 없음';$("#crm tbody").replaceChildren();
+  document.dispatchEvent(new CustomEvent('booth-session-reset'));
+}
 function stopCamera(){
+  if(fileUrl){filePosition=video.currentTime;updateFileProgress('분석 중지');}
   running = false;
   cancelAnimationFrame(loopRaf); loopRaf = 0;
+  video.onended=null;video.onerror=null;
   video.pause();
   if(video.srcObject){ video.srcObject.getTracks().forEach(track=>{track.onended=null;track.stop();}); video.srcObject=null; }
   if(fileUrl){ video.removeAttribute("src"); URL.revokeObjectURL(fileUrl); fileUrl=null; }
-  $("#startBtn").textContent="카메라 시작";
+  syncInputUi();
   $("#startBtn").setAttribute("aria-pressed","false");
-  $("#hud").textContent="카메라 꺼짐 · 다시 시작할 수 있습니다";
+  $("#hud").textContent=analysisSource.type==='file'?"영상 분석 중지 · 결과를 CSV로 저장할 수 있습니다":"카메라 꺼짐 · 다시 시작할 수 있습니다";
   lastTs=-1; lastDets=[];
   // Cancel incomplete sampling when the input is stopped; completed results remain.
   if(quadCal) $("#quadInfo").textContent=quadModel?"보정 중단 · 이전 보정값 유지":"기본 시선 판별 · 보정 없이 시작";
@@ -337,24 +371,37 @@ function stopCamera(){
 $("#startBtn").onclick = async () => {
   if(starting) return;
   if(running){ stopCamera(); return; }
-  starting=true; $("#startBtn").disabled=true; $("#startBtn").textContent="연결 중…";
+  const inputType=$("#srcSel").value,selectedFile=$("#fileIn").files[0];
+  if(inputType==='file'&&!selectedFile){$("#fileStatus").textContent='먼저 분석할 영상을 첨부하세요.';return;}
+  starting=true; $("#startBtn").disabled=true; $("#startBtn").textContent="준비 중…";
+  $("#srcSel").disabled=true;$("#fileIn").disabled=true;
   try{
     if(!landmarker) await init();
-    if($("#srcSel").value==="file" && $("#fileIn").files[0]){
-      fileUrl=URL.createObjectURL($("#fileIn").files[0]); video.srcObject=null; video.src=fileUrl; video.loop=true;
+    if(inputType==='file'){
+      fileUrl=URL.createObjectURL(selectedFile); video.srcObject=null; video.src=fileUrl; video.loop=false;video.playbackRate=1;
     } else {
       const stream = await navigator.mediaDevices.getUserMedia({video:{width:{ideal:1920},height:{ideal:1080},frameRate:{ideal:30}}});
       video.srcObject = stream;
       stream.getVideoTracks().forEach(track=>track.onended=stopCamera);
     }
     await video.play();
+    const changedSource=analysisSource.type!==inputType;
+    analysisSource={type:inputType,name:inputType==='file'?selectedFile.name:''};
+    if(inputType==='file'||changedSource) resetObservation();
+    filePosition=0;lastVideoTime=0;
+    if(inputType==='file'){
+      video.onended=()=>{stopCamera();$("#fileProgress").value=1;$("#fileStatus").textContent=`${selectedFile.name} · 분석 완료 · ${filePosition.toFixed(1)}초`;$("#hud").textContent=Object.values(totals).some(s=>s>0)?'영상 분석 완료 · 결과를 CSV로 저장하세요':'영상 분석 완료 · 제품 응시 기록 없음 · 얼굴과 눈이 보이는 영상인지 확인하세요';};
+      video.onerror=()=>{stopCamera();$("#fileStatus").textContent='영상을 재생할 수 없습니다. MP4(H.264) 또는 WebM으로 다시 선택하세요.';};
+    }
     lastTs=-1; lastDets=[]; lastFrame=lastDetTime=performance.now();
-    running=true; $("#startBtn").textContent="카메라 끔";
+    running=true; $("#startBtn").textContent=inputType==='file'?"영상 분석 중지":"카메라 끔";
+    renderSide();
     $("#startBtn").setAttribute("aria-pressed","true"); loop();
   }catch(err){
     stopCamera(); $("#hud").textContent="시작 실패 (설정·검증의 로딩 기록 확인)";
+    if(inputType==='file') $("#fileStatus").textContent='영상 분석을 시작하지 못했습니다. 재생 가능한 파일인지 확인하세요. 상세 원인은 설정·검증의 로딩 기록에 표시됩니다.';
     $("#loadLog").textContent=err.message+"\n"+loadLog.join("\n");
-  }finally{ starting=false; $("#startBtn").disabled=false; }
+  }finally{ starting=false; $("#startBtn").disabled=false;$("#srcSel").disabled=false;$("#fileIn").disabled=false; }
 };
 window.addEventListener("beforeunload",()=>{if(video.srcObject)video.srcObject.getTracks().forEach(t=>t.stop());});
 
@@ -362,6 +409,7 @@ let fpsT=performance.now(), fpsN=0, fps=0, lastFrame=performance.now(), lastDetT
 function loop(){
   if(!running) return;
   const now = performance.now(); const dt = Math.min((now-lastFrame)/1000, 0.2); lastFrame = now;
+  if(analysisSource.type==='file'){filePosition=video.currentTime;updateFileProgress();}
   const w = video.videoWidth||1280, h = video.videoHeight||720;
   if(cv.width!==w){ cv.width=w; cv.height=h; }
   const mirror=mirrorCamera();
@@ -373,13 +421,14 @@ function loop(){
   const mode = $("#modeSel").value;
   let dets = [];
   if(res && res.faceLandmarks){
-    fresh=true; accDt=Math.min((now-lastDetTime)/1000,0.3); lastDetTime=now;
+    fresh=true; accDt=analysisSource.type==='file'?Math.min(Math.max(0,filePosition-lastVideoTime),0.3):Math.min((now-lastDetTime)/1000,0.3); lastDetTime=now;lastVideoTime=filePosition;
     res.faceLandmarks.forEach((lm,i)=>{
       const info = faceFeatures(lm, res.faceBlendshapes?.[i], w, h);
       info.mat = res.facialTransformationMatrixes?.[i]?.data || null;
       dets.push({cx:info.box[0]+info.box[2]/2, cy:info.box[1]+info.box[3]/2, info, lm});
     });
     updateTracks(dets, now, w);
+    if(analysisSource.type==='file') dets.forEach(d=>{if(d.track.firstMediaTime==null)d.track.firstMediaTime=filePosition;});
     lastDets = dets;
   } else { dets = lastDets; }
   // privacy blur
@@ -695,7 +744,7 @@ function aoiById(id){ return aois.find(a=>a.id==id) || QUADS.find(q=>q.id==id); 
 function renderSide(){
   const now=performance.now();
   $("#people").innerHTML = tracks.length ? tracks.map(t=>{
-    const stay=((now-t.firstSeen)/1000).toFixed(0);
+    const stay=trackStay(t,now).toFixed(0);
     const items=Object.entries(t.dwell).sort((a,b)=>b[1]-a[1]);
     const max=Math.max(1,...items.map(x=>x[1]));
     return `<div class="person"><b>방문객 #${t.id}</b> · 체류 ${stay}초 · 지금 ${t.cur?t.cur.name:"영역 밖"}
@@ -705,8 +754,8 @@ function renderSide(){
   $("#totals").innerHTML = tot.length ? tot.map(([id,s])=>{const a=aoiById(id); if(!a) return ""; return `<div>${a.name} ${s.toFixed(1)}초</div><div class="bar" style="width:${(s/m*100).toFixed(0)}%;background:${a.color}"></div>`}).join("") : "-";
   // Read-only view data: the customer page uses the same totals and stay time as this panel.
   document.dispatchEvent(new CustomEvent("booth-observation",{detail:{
-    running,
-    people:tracks.map(t=>({trackId:t.id,stay:((now-t.firstSeen)/1000).toFixed(0),current:t.cur?t.cur.name:"영역 밖"})),
+    running,source:{...analysisSource},
+    people:tracks.map(t=>({trackId:t.id,stay:trackStay(t,now).toFixed(0),current:t.cur?t.cur.name:"영역 밖"})),
     products:tot.map(([id,seconds])=>{const a=aoiById(id);return a?{id,name:a.name,color:a.color,seconds}:null;}).filter(Boolean)
   }}));
 }

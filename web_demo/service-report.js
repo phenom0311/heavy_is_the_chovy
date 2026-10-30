@@ -15,7 +15,7 @@
     const stay=snapshot.stay===null?'현재 방문 체류 기록은 아직 없습니다.':`현재 방문의 마지막 체류 기록은 ${Number(snapshot.stay).toFixed(0)}초입니다.`;
     result.summary=[
       `고객 ID 1의 1인 시연에서 응시가 기록된 영역은 ${products.length}개이며, 제품별 누적 응시의 합계는 ${total.toFixed(1)}초입니다. ${leading}`,
-      `${stay} 제품 응시는 페이지를 연 이후의 누적값이고, 체류는 현재 또는 마지막 추적 방문 기준입니다. 이 기록은 시선 관측 결과이며 제품 선호나 구매 의도를 확정하지 않습니다.`
+      `${stay} 제품 응시는 현재 분석의 누적값이고, 체류는 현재 또는 마지막 추적 방문 기준입니다. 이 기록은 시선 관측 결과이며 제품 선호나 구매 의도를 확정하지 않습니다.`
     ];
     if(products.length>=2 && top.seconds.toFixed(1)!==bottom.seconds.toFixed(1)){
       result.recommendations.push({text:`${top.name}과 ${bottom.name}의 위치를 교환한 뒤 같은 시간 동안 다시 관찰해 보세요. 위치에 따른 차이가 있는지 비교할 수 있습니다.`,basis:`기록된 영역 중 최다 ${top.seconds.toFixed(1)}초, 최소 ${bottom.seconds.toFixed(1)}초. 위치 변경 효과는 아직 측정하지 않았습니다.`});
@@ -37,9 +37,10 @@
     const headers=['내보낸시각_UTC','관측갱신시각_UTC','고객ID','구분','항목','영역ID','제품명','값','단위','응시비중_퍼센트','내용','근거_집계범위'];
     const rows=[headers];
     const row=(kind,item,id,name,value,unit,share,text,basis)=>rows.push([exportedAt,report.observedAt,1,kind,item,id,name,value,unit,share,text,basis]);
+    row('분석 정보','입력 소스','','','','','',report.source?.type==='file'?'첨부 영상':'웹캠',report.source?.name||'');
     row('관측값','현재 방문 체류','','',report.stay===null?'':Number(report.stay).toFixed(0),'초','','','실시간 관찰의 현재 또는 마지막 추적 방문 기준; 전체 방문 합계가 아님');
-    row('관측값','누적 응시 합계','','',report.total.toFixed(1),'초','','','현재 페이지의 제품별 누적 응시 합계');
-    report.products.forEach(p=>row('관측값','제품별 누적 응시',p.id,p.name,p.seconds.toFixed(1),'초',p.share.toFixed(1),'','현재 페이지 누적; 비중 분모는 제품별 누적 응시 합계'));
+    row('관측값','누적 응시 합계','','',report.total.toFixed(1),'초','','','현재 분석의 제품별 누적 응시 합계');
+    report.products.forEach(p=>row('관측값','제품별 누적 응시',p.id,p.name,p.seconds.toFixed(1),'초',p.share.toFixed(1),'','현재 분석 누적; 비중 분모는 제품별 누적 응시 합계'));
     report.summary.forEach((text,i)=>row('관측 요약',`요약 ${i+1}`,'','','','','',text,'관측 수치를 규칙 기반으로 문장화'));
     report.recommendations.forEach((r,i)=>row('개선 실험 제안',`제안 ${i+1}`,'','','','','',r.text,r.basis));
     return '\uFEFF'+rows.map(cells=>cells.map(csvCell).join(',')).join('\r\n')+'\r\n';
