@@ -6,7 +6,7 @@
 실행: python space_scan_app.py  →  브라우저에서 http://127.0.0.1:7860
 """
 from __future__ import annotations
-import json, os, tempfile
+import json, os, tempfile, time
 import numpy as np
 import gradio as gr
 import torch
@@ -26,8 +26,12 @@ from geometry import fit_floor_plane, BoothFrame, summarize_object
 LAYOUT_PATH = Path(__file__).resolve().parents[1] / "booth_layout.json"   # contracts/README.md 참고
 
 DEVICE = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
+# 속도는 사진 크기가 좌우함. vits나 낮은 MOGE_RES는 더 빠르지 않으면서 물체 크기가 달라지므로 기본으로 쓰지 않는다
 MOGE_ID = os.environ.get("MOGE_ID", "Ruicheng/moge-2-vitb-normal" if DEVICE == "cpu" else "Ruicheng/moge-2-vitl-normal")
-SAM_ID = os.environ.get("SAM_ID", "facebook/sam2.1-hiera-small")
+SAM_ID = os.environ.get("SAM_ID", "facebook/sam2.1-hiera-tiny")
+MAX_SIDE = int(os.environ.get("SCAN_MAX_SIDE", "1280"))        # 사진 긴 변 상한(px)
+MOGE_RES = int(os.environ.get("MOGE_RES", "9"))                # MoGe resolution_level (0~9)
+AMG_POINTS = int(os.environ.get("AMG_POINTS", "24"))
 COLORS = [(88, 166, 255), (63, 185, 80), (247, 120, 186), (210, 153, 34), (163, 113, 247), (57, 197, 207), (255, 123, 114), (227, 179, 65)]
 
 _moge = _sam = _amg = _font = None
@@ -56,7 +60,7 @@ def amg():
     global _amg
     if _amg is None:
         from sam2.automatic_mask_generator import SAM2AutomaticMaskGenerator
-        _amg = SAM2AutomaticMaskGenerator(sam().model, points_per_side=24, pred_iou_thresh=0.8,
+        _amg = SAM2AutomaticMaskGenerator(sam().model, points_per_side=AMG_POINTS, pred_iou_thresh=0.8,
                                           stability_score_thresh=0.9, min_mask_region_area=800)
     return _amg
 
@@ -64,18 +68,28 @@ def amg():
 # ------------------------------------------------------------------ 상태
 def new_state():
     return {"img": None, "pts": None, "valid": None, "normal": None, "up": None,
-            "origin_px": None, "frame": None, "yaw_adj": 0.0,
+            "origin_px": None, "frame": None, "yaw_adj": 0.0, "sam_ready": False,
             "prompts": [], "objects": [], "candidates": []}
 
 
 # ------------------------------------------------------------------ 1. 3D 복원
+def fit_size(img):
+    scale = MAX_SIDE / max(img.shape[:2])
+    if scale >= 1:
+        return img
+    import cv2
+    return cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+
+
 @torch.inference_mode()
 def analyze(img, st):
     if img is None:
         raise gr.Error("부스 전체 사진을 먼저 넣어주세요.")
+    t0 = time.perf_counter()
+    img = fit_size(img)
     st = new_state(); st["img"] = img
     t = torch.tensor(img / 255.0, dtype=torch.float32, device=DEVICE).permute(2, 0, 1)
-    out = moge().infer(t, use_fp16=(DEVICE == "cuda"))
+    out = moge().infer(t, resolution_level=MOGE_RES, use_fp16=(DEVICE == "cuda"))
     pts = out["points"].float().cpu().numpy()                     # (H,W,3) 미터, OpenCV 좌표
     valid = out["mask"].cpu().numpy().astype(bool) if "mask" in out else np.isfinite(pts).all(-1)
     st["pts"], st["valid"] = pts, valid & np.isfinite(pts).all(-1)
@@ -84,8 +98,7 @@ def analyze(img, st):
         st["up"], _ = fit_floor_plane(pts[st["valid"]])
     except RuntimeError as e:                                     # 바닥이 안 보이는 사진: 원인을 화면에 표시
         raise gr.Error(str(e))
-    sam().set_image(img)
-    msg = f"3D 복원 완료 · 장치 {DEVICE} · 모델 {MOGE_ID}\n다음: '정면 카메라 위치' 모드로 사진 속 정면 카메라를 클릭하세요."
+    msg = f"3D 복원 완료 · {time.perf_counter() - t0:.1f}초 · {img.shape[1]}x{img.shape[0]} · 장치 {DEVICE} · 모델 {MOGE_ID}\n다음: '정면 카메라 위치' 모드로 사진 속 정면 카메라를 클릭하세요."
     return st, render_overlay(st), msg, plot3d(st), plan(st), table(st)
 
 
@@ -101,6 +114,7 @@ def on_click(mode, st, evt: gr.SelectData):
     else:
         st["prompts"].append((x, y, 1 if mode == "물체 +점" else 0))
         msg = f"점 {len(st['prompts'])}개 · 이름을 쓰고 '물체 확정'을 누르세요."
+        return st, render_overlay(st, preview=True), msg, gr.update(), gr.update(), gr.update()   # 점만 찍을 때 3D 다시 그리지 않음
     return st, render_overlay(st, preview=True), msg, plot3d(st), plan(st), table(st)
 
 
@@ -120,6 +134,8 @@ def rebuild_frame(st):
 def preview_mask(st):
     if not st["prompts"]:
         return None
+    if not st["sam_ready"]:                                   # 자동 제안만 쓰면 이 단계는 필요 없음
+        sam().set_image(st["img"]); st["sam_ready"] = True
     p = np.array([[a, b] for a, b, _ in st["prompts"]], float)
     l = np.array([c for *_, c in st["prompts"]], int)
     masks, scores, _ = sam().predict(point_coords=p, point_labels=l, multimask_output=False)
@@ -259,7 +275,7 @@ def render_overlay(st, preview=False):
     return img
 
 
-def plot3d(st, n=25000):
+def plot3d(st, n=12000):
     fig = go.Figure()
     if st["pts"] is not None and st["frame"] is not None:
         idx = np.flatnonzero(st["valid"].ravel())
@@ -340,4 +356,4 @@ with gr.Blocks(title="부스 공간 스캔") as demo:
     exp.click(export, [st], [fout])
 
 if __name__ == "__main__":
-    demo.launch()
+    demo.launch(allowed_paths=[str(LAYOUT_PATH)])             # 저장 파일이 실행 폴더 밖에 있어도 내려받기 칸에 표시
