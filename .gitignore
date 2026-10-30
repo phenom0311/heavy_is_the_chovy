@@ -10,3 +10,4 @@ data/
 .env
 web_demo/*.zip
 web_demo/mediapipe/
+booth_vision/demo/output/

@@ -44,9 +44,41 @@ if not face.exists():
         "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task", face))
 
 l2cs = MODELS / "L2CSNet_gaze360.pkl"
-if l2cs.exists():
-    print("  [완료] L2CS 가중치 있음")
-else:
-    print("  [수동] L2CS 가중치: https://github.com/Ahmednull/L2CS-Net 의 README에 있는 Google Drive 링크에서")
-    print(f"         L2CSNet_gaze360.pkl 을 받아 {l2cs} 에 넣어주세요.")
+
+def _read_safetensors(path):
+    """safetensors 패키지 없이 읽기 (형식: 8바이트 헤더 길이 + JSON 헤더 + 원본 바이트)."""
+    import json, struct, numpy as np, torch
+    raw = Path(path).read_bytes(); n = struct.unpack("<Q", raw[:8])[0]
+    head = json.loads(raw[8:8 + n]); body = raw[8 + n:]
+    dt = {"F32": np.float32, "F16": np.float16, "I64": np.int64, "I32": np.int32, "BF16": None}
+    sd = {}
+    for k, v in head.items():
+        if k == "__metadata__": continue
+        a, b = v["data_offsets"]
+        sd[k] = torch.from_numpy(np.frombuffer(body[a:b], dtype=dt[v["dtype"]]).reshape(v["shape"]).copy())
+    return sd
+
+def get_l2cs():
+    """원본은 Google Drive 수동 다운로드라, Py-Feat가 Hugging Face에 다시 올린 같은 Gaze360 가중치를 받아 .pkl로 변환."""
+    if l2cs.exists(): return
+    import torch
+    from huggingface_hub import hf_hub_download, list_repo_files
+    from l2cs.utils import getArch
+    repo = "py-feat/l2cs"
+    fn = next(f for f in list_repo_files(repo) if f.endswith((".safetensors", ".pkl", ".pth", ".pt")))
+    path = hf_hub_download(repo, fn)
+    sd = _read_safetensors(path) if fn.endswith(".safetensors") else torch.load(path, map_location="cpu")
+    model = getArch("ResNet50", 90)
+    for pre in ["", "model.", "module.", "l2cs.", "net."]:
+        cand = {k[len(pre):]: v for k, v in sd.items() if k.startswith(pre)}
+        try:
+            model.load_state_dict(cand, strict=True); torch.save(cand, l2cs); return
+        except Exception:
+            pass
+    raise RuntimeError(f"가중치 이름이 맞지 않음(예: {list(sd)[:3]}). README의 Google Drive에서 수동으로 받아주세요")
+
+step("L2CS 시선 가중치 (Gaze360, Hugging Face py-feat/l2cs에서 변환)", get_l2cs)
+if not l2cs.exists():
+    print("  [수동] https://github.com/Ahmednull/L2CS-Net README의 Google Drive에서 L2CSNet_gaze360.pkl 을 받아")
+    print(f"         {l2cs} 에 넣어주세요.")
 print("모델 위치:", MODELS)
