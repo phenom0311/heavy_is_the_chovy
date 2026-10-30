@@ -9,5 +9,8 @@ huggingface_hub
 # ① 공간 스캔
 git+https://github.com/microsoft/MoGe.git
 git+https://github.com/facebookresearch/sam2.git
+# ①-여러 장 모드(VGGT): numpy<2를 요구해서 여기 넣지 않음 → install_vggt.bat (--no-deps 설치)
+einops
+safetensors
 # ② 시선 추적
 git+https://github.com/edavalosanaya/L2CS-Net.git@main

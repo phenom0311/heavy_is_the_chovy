@@ -1,6 +1,6 @@
 # heavy_is_the_chovy — 부스 비전 데모
 
-규칙: [AGENTS.md](AGENTS.md)(AI용) · [CONTRIBUTING.md](CONTRIBUTING.md)(사람용) · 데이터 형식: [contracts/](contracts/README.md)
+규칙: [AGENTS.md](AGENTS.md)(AI용) · [CONTRIBUTING.md](CONTRIBUTING.md)(사람용) · 데이터 형식: [contracts/](contracts/README.md) · 통합 테스트: [TESTING.md](TESTING.md)
 
 ## 폴더 구조
 ```

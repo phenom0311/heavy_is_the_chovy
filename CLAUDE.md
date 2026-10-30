@@ -10,9 +10,9 @@
 | 담당자 | 깃허브 | 역할 | 수정 가능한 폴더 |
 |---|---|---|---|
 | 박정민 | @J0MinPark | 공간 스캔 | `booth_vision/scan/` |
-| 김혜중 | (아이디 추가 예정) | 시선 추적 + 공용·계약 관리 | `booth_vision/gaze/`, `booth_vision/common/`, `contracts/`, `booth_vision/requirements.txt` |
+| 김혜중 | @jkzk1397 | 시선 추적 + 공용·계약 관리 | `booth_vision/gaze/`, `booth_vision/common/`, `contracts/`, `booth_vision/requirements.txt` |
 | 주현상 | @phenom0311 | 웹·대시보드 | `web_demo/`, `dashboard/` |
-| 정재서 | (아이디 확인 필요) | 발표·데이터 분석·검증 | `docs/`, `analysis/` |
+| 정재서 | @jjaeseo | 발표·데이터 분석·검증 | `docs/`, `analysis/` |
 - 담당 밖 파일 수정이 필요하면 수정하지 말고, 필요한 변경을 "요청 사항"으로 출력하고 멈춘다.
 - 루트 파일(setup.bat, run_*.bat, env.bat, README.md, AGENTS.md, CLAUDE.md, CONTRIBUTING.md)은 김혜중 담당. 다른 사람은 요청만.
 
@@ -31,10 +31,11 @@
 
 ## 4. 코드 규칙
 - 파이썬 3.11. 경로는 `pathlib`. 모델·캐시 경로는 `env.bat`의 환경변수(HF_HOME, TORCH_HOME)를 따른다.
-- 공용 계산은 `booth_vision/common/geometry.py`를 import해서 쓴다. 복사해서 따로 만들지 않는다.
+- 공용 계산은 `booth_vision/common/geometry.py`(좌표·판정), `gaze_calib.py`(배치도 기준 시선 보정)를 import해서 쓴다. 복사해서 따로 만들지 않는다.
 - 새 기능은 기존 동작을 깨지 않게 옵션(인자, 체크박스)으로 추가한다.
 - 실행 방법이 바뀌면 그 폴더의 README에 한 줄 추가한다.
 
 ## 5. 커밋
 - 작은 단위로. 메시지 앞에 `[폴더]` 접두사. 예: `[gaze] 렌즈 보정 키 추가`
-- 커밋 전: `python -m py_compile <수정한 파일>`. `common/`을 건드렸다면 `python booth_vision/common/test_geometry.py` 통과 확인.
+- 커밋 전: `python -m py_compile <수정한 파일>`. `common/`을 건드렸다면 `booth_vision/common/`에서 `python test_geometry.py`, `python test_gaze_calib.py` 통과 확인.
+- 통합 테스트 절차는 `TESTING.md`.
