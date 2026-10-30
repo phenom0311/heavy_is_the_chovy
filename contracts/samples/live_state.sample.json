@@ -1,0 +1,47 @@
+{
+  "t": 1793376000.0,
+  "people": [
+    {
+      "id": 1,
+      "pos_cm": [
+        -20,
+        35,
+        120
+      ],
+      "yaw": -31.5,
+      "pitch": -8.2,
+      "looking_at": "AgentBase",
+      "dwell": {
+        "AgentBase": 6.4,
+        "ModelBase": 2.1
+      }
+    },
+    {
+      "id": 2,
+      "pos_cm": [
+        60,
+        30,
+        150
+      ],
+      "yaw": 12.0,
+      "pitch": -6.0,
+      "looking_at": "NADIA-ANE",
+      "dwell": {
+        "NADIA-ANE": 3.3
+      }
+    }
+  ],
+  "totals": {
+    "GPUBASE": 4.0,
+    "AgentBase": 6.4,
+    "ModelBase": 2.1,
+    "NADIA-ANE": 3.3
+  },
+  "pairs": [
+    {
+      "a": "AgentBase",
+      "b": "ModelBase",
+      "n": 1
+    }
+  ]
+}

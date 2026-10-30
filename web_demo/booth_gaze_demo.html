@@ -1,0 +1,674 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>부스 시선 레이더</title>
+<style>
+:root{--bg:#0d1117;--panel:#161b22;--line:#30363d;--fg:#e6edf3;--muted:#8b949e;--acc:#58a6ff;--ok:#3fb950;--warn:#d29922;--bad:#f85149}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font-family:"Pretendard","Noto Sans KR",system-ui,sans-serif;font-size:14px}
+header{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 16px;border-bottom:1px solid var(--line)}
+h1{font-size:20px;margin:0}
+.badge{font-size:12px;color:var(--muted);border:1px solid var(--line);border-radius:999px;padding:4px 10px}
+main{display:grid;grid-template-columns:minmax(0,1fr) 380px;gap:12px;padding:12px}
+.stage{position:relative;background:#000;border-radius:10px;overflow:hidden}
+canvas#view{width:100%;display:block}
+.hud{position:absolute;left:10px;top:10px;font-size:12px;background:rgba(0,0,0,.55);padding:6px 10px;border-radius:6px}
+.side{display:flex;flex-direction:column;gap:10px;max-height:calc(100vh - 70px);overflow:auto}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px 12px}
+.card h3{margin:0 0 8px;font-size:13px;color:var(--muted);font-weight:600}
+button,select,input{font:inherit;color:var(--fg);background:#21262d;border:1px solid var(--line);border-radius:6px;padding:5px 9px}
+button{cursor:pointer}button:hover{border-color:var(--acc)}
+button.primary{background:var(--acc);color:#04111f;border-color:var(--acc);font-weight:700}
+.row{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin:4px 0}
+.aoi{display:grid;grid-template-columns:14px 1fr auto;gap:6px;align-items:center;padding:4px 0;border-bottom:1px dashed var(--line)}
+.sw{width:12px;height:12px;border-radius:3px}
+.small{font-size:12px;color:var(--muted)}
+.person{padding:6px 0;border-bottom:1px dashed var(--line)}
+.bar{height:8px;border-radius:3px;margin:2px 0}
+.alert{background:#2d1b00;border:1px solid var(--warn);border-radius:8px;padding:8px;margin:6px 0;animation:pop .4s}
+@keyframes pop{from{transform:scale(.95);opacity:.3}to{transform:none;opacity:1}}
+table{width:100%;border-collapse:collapse;font-size:12px}td,th{border-bottom:1px solid var(--line);padding:4px;text-align:left}
+.tag{display:inline-block;font-size:11px;padding:1px 6px;border-radius:999px;border:1px solid var(--line)}
+@media (max-width:1000px){main{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<header>
+  <h1>부스 시선 레이더</h1>
+  <span class="badge">카메라 영상은 이 브라우저 안에서만 처리 · 저장 안 함 · 얼굴 식별 안 함</span>
+</header>
+<main>
+  <section>
+    <div class="stage"><canvas id="view" width="1280" height="720"></canvas><div class="hud" id="hud">시작 버튼을 누르세요</div></div>
+    <div class="card" id="b3dCard" style="margin-top:8px">
+      <h3>3D 부스 지도 — 왼쪽: 위에서 본 모습 · 오른쪽: 방문객 쪽에서 본 정면</h3>
+      <canvas id="map3d" width="1280" height="420" style="width:100%;background:#0b0f14;border-radius:8px"></canvas>
+      <div class="row">
+        <button class="primary" id="distCalBtn">① 거리 보정 (카메라에서 1m에 서서)</button>
+        <button class="primary" id="lensCalBtn">② 렌즈 기준 보정 (카메라 렌즈 2초 보기)</button>
+        <label class="small"><input type="checkbox" id="flipX"> 좌우 반전</label>
+        <label class="small"><input type="checkbox" id="flipY"> 위아래 반전</label>
+        <label class="small">판정 허용각 <input type="range" id="tolDeg" min="5" max="35" step="1" value="15"> <span id="tolVal">15°</span></label>
+        <label class="small">눈동자 각도 <input type="range" id="eyeDeg" min="0" max="40" step="1" value="18"></label>
+      </div>
+      <div class="small" id="diag">진단: -</div>
+      <div class="small">좌표는 <b>방문객이 카메라를 마주 볼 때</b> 기준입니다. X = 방문객의 오른쪽(+)/왼쪽(−), Y = 카메라 렌즈보다 위(+)/아래(−), 앞 = 카메라 면보다 방문객 쪽으로 나온 거리. 단위 cm.<br>
+      진단 확인법: 방문객이 자기 오른쪽으로 걸어가면 머리 X가 +로, 앉으면 머리 Y가 −로 바뀌어야 합니다. 반대면 반전 체크.</div>
+    </div>
+    <div class="row" style="margin-top:8px">
+      <button class="primary" id="startBtn">카메라 시작</button>
+      <label class="small">입력 <select id="srcSel"><option value="cam">웹캠</option><option value="file">영상 파일</option></select></label>
+      <input type="file" id="fileIn" accept="video/*" style="display:none">
+      <label class="small">모드 <select id="modeSel">
+        <option value="b3d" selected>3D 부스 모드 (가운데 카메라 기준, 실물 제품 위치로 판정)</option>
+        <option value="quad">4분할 모드 (화면을 좌상·우상·좌하·우하로)</option>
+        <option value="panel">패널 정면 모드 (카메라가 패널 쪽에서 방문객을 봄)</option>
+        <option value="scene">CCTV 장면 모드 (화면 속 영역에 시선선이 닿는지)</option>
+      </select></label>
+      <label class="small"><input type="checkbox" id="blurChk" checked> 얼굴 블러</label>
+      <label class="small"><input type="checkbox" id="meshChk"> 랜드마크 표시</label>
+      <label class="small">최대 인원 <input type="number" id="maxFaces" value="4" min="1" max="8" style="width:52px"></label>
+    </div>
+    <div class="row">
+      <label class="small"><input type="checkbox" id="eyeZoom" checked> 눈 확대 보기</label>
+      <label class="small">눈동자 반영 <input type="range" id="eyeW" min="0" max="3" step="0.1" value="1.2"> </label>
+      <label class="small">흔들림 줄이기 <input type="range" id="smooth" min="0.1" max="1" step="0.05" value="0.35"></label>
+      <span class="small">※ 눈동자 반영을 바꾸면 보정을 다시 하세요</span>
+    </div>
+    <div class="row">
+      <button class="primary" id="quadCalBtn">4분할 보정 시작</button>
+      <label class="small"><input type="checkbox" id="speakChk" checked> 소리로 알려주기(화면을 안 봐도 확인)</label>
+      <label class="small">전환 둔감도 <input type="range" id="quadMargin" min="0" max="1.5" step="0.05" value="0.35"></label>
+      <span class="small" id="quadInfo">보정 전</span>
+    </div>
+    <div class="row small">모델 파일 선택(인터넷이 막혔을 때): <input type="file" id="modelFile" accept=".task"></div>
+    <pre id="loadLog" class="small" style="white-space:pre-wrap;margin:4px 0"></pre>
+    <p class="small">패널 정면 모드: 각 관심 영역을 한 번씩 "보정"(2초 바라보기)하면 그 방향을 학습합니다. CCTV 장면 모드: 관심 영역을 화면 위에 다각형으로 그리면, 각 사람의 얼굴 방향 시선선이 닿는 영역을 판정합니다.</p>
+  </section>
+
+  <aside class="side">
+    <div class="card">
+      <h3>관심 영역 (마스킹)</h3>
+      <div class="row"><input id="aoiName" placeholder="영역 이름 (예: NADIA-ANE 패널)" style="flex:1"><button id="addAoi">추가</button></div>
+      <div class="row small">빠른 추가:
+        <button data-q="GPUBASE">GPUBASE</button><button data-q="AgentBase">AgentBase</button><button data-q="NADIA-ANE">NADIA-ANE</button><button data-q="ALLM.H">ALLM.H</button><button data-q="상담 테이블">상담 테이블</button>
+      </div>
+      <div id="aoiList"></div>
+      <div class="small" id="drawHint"></div>
+    </div>
+
+    <div class="card">
+      <h3>지금 부스 앞 사람들</h3>
+      <div id="people" class="small">아직 없음</div>
+    </div>
+
+    <div class="card">
+      <h3>직원 알림</h3>
+      <div class="row small">알림 기준 <input type="number" id="alertSec" value="6" min="2" max="60" style="width:52px">초 이상 한 영역 응시</div>
+      <div id="alerts" class="small">알림 없음</div>
+    </div>
+
+    <div class="card">
+      <h3>명찰 스캔 → CRM 관심제품</h3>
+      <div class="row"><input id="badge" placeholder="고객ID 또는 명찰번호" style="flex:1"><button id="scanBtn">스캔</button></div>
+      <div class="small">스캔 순간 화면에 가장 오래 머문 사람을 연결하고, 그 사람이 가장 오래 본 영역을 관심제품으로 기록합니다(확인방식=관찰).</div>
+      <table id="crm"><thead><tr><th>ID</th><th>관심제품(관찰)</th><th>응시</th><th>체류</th></tr></thead><tbody></tbody></table>
+    </div>
+
+    <div class="card">
+      <h3>정확도 검증</h3>
+      <div class="row"><select id="valAoi"></select><select id="valDist"><option>1m</option><option>2m</option><option>3m</option></select><button id="valBtn">5초 측정</button></div>
+      <div class="small">참가자 1명이 선택한 영역을 5초 바라보는 동안, 프레임별 판정이 정답과 맞는 비율을 기록합니다.</div>
+      <table id="valTbl"><thead><tr><th>정답 영역</th><th>거리</th><th>모드</th><th>일치율</th><th>프레임</th></tr></thead><tbody></tbody></table>
+    </div>
+
+    <div class="card">
+      <h3>영역별 누적 응시 (초)</h3>
+      <div id="totals" class="small">-</div>
+    </div>
+  </aside>
+</main>
+
+<script type="module">
+// 로딩 순서: 같은 폴더의 로컬 파일 → jsdelivr → unpkg
+const SOURCES = [
+  {lib:"./mediapipe/vision_bundle.mjs", wasm:"./mediapipe/wasm"},
+  {lib:"https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs", wasm:"https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"},
+  {lib:"https://unpkg.com/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs", wasm:"https://unpkg.com/@mediapipe/tasks-vision@0.10.14/wasm"}
+];
+const MODEL_URLS = ["./face_landmarker.task","https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task"];
+let FaceLandmarker, FilesetResolver, DrawingUtils, WASM_BASE;
+const loadLog = [];
+async function loadLib(){
+  for(const s of SOURCES){
+    try{ const m = await import(s.lib); ({FaceLandmarker, FilesetResolver, DrawingUtils} = m); WASM_BASE = s.wasm; loadLog.push("라이브러리 OK: "+s.lib); return; }
+    catch(e){ loadLog.push("라이브러리 실패: "+s.lib); }
+  }
+  throw new Error("MediaPipe 라이브러리를 불러오지 못했습니다.\n"+loadLog.join("\n"));
+}
+async function loadModelBuffer(){
+  const picked = document.querySelector("#modelFile")?.files?.[0];
+  if(picked){ loadLog.push("모델: 직접 선택한 파일"); return new Uint8Array(await picked.arrayBuffer()); }
+  for(const u of MODEL_URLS){
+    try{ const r = await fetch(u); if(!r.ok) throw new Error(r.status); loadLog.push("모델 OK: "+u); return new Uint8Array(await r.arrayBuffer()); }
+    catch(e){ loadLog.push("모델 실패: "+u); }
+  }
+  throw new Error("얼굴 모델(face_landmarker.task)을 불러오지 못했습니다. 오른쪽 '모델 파일 선택'으로 직접 넣어주세요.\n"+loadLog.join("\n"));
+}
+
+const $ = s => document.querySelector(s);
+const cv = $("#view"), ctx = cv.getContext("2d");
+const video = document.createElement("video"); video.playsInline = true; video.muted = true;
+const COLORS = ["#58a6ff","#3fb950","#f778ba","#d29922","#a371f7","#39c5cf","#ff7b72","#e3b341"];
+
+let landmarker = null, running = false, lastTs = -1;
+let aois = [];            // {id,name,color,poly:[[x,y]...], centroid:[..], spread:[..], samples:[]}
+let drawing = null;       // aoi being drawn
+let calibrating = null;   // {aoi, until, samples}
+let tracks = [];          // {id,cx,cy,lastSeen,firstSeen,dwell:{aoiId:sec},cur:aoiId,curSince,alerted:Set,feat}
+let nextTrackId = 1;
+let totals = {};
+let validating = null;
+const crmRows = [];
+
+/* ---------- AOI UI ---------- */
+function addAoi(name){
+  name = (name||"").trim(); if(!name) return;
+  const DX=[-90,-35,35,90,-140,140,0,0], k=aois.length;
+  const a = {id: Date.now()+Math.random(), name, color: COLORS[k % COLORS.length], poly: [], centroid: null, spread: null,
+             px: DX[k % DX.length], py: k>=6 ? (k===6?45:-35) : 15, pd: 0};
+  aois.push(a); renderAois();
+}
+$("#addAoi").onclick = () => { addAoi($("#aoiName").value); $("#aoiName").value=""; };
+document.querySelectorAll("[data-q]").forEach(b => b.onclick = () => addAoi(b.dataset.q));
+
+function renderAois(){
+  const box = $("#aoiList"); box.innerHTML = "";
+  aois.forEach(a => {
+    const d = document.createElement("div"); d.className = "aoi";
+    const st = [a.poly.length>=3 ? '<span class="tag">영역 있음</span>' : '', a.centroid ? '<span class="tag">보정됨</span>' : ''].join(" ");
+    d.innerHTML = `<span class="sw" style="background:${a.color}"></span><span>${a.name} ${st}</span><span></span>`;
+    const ctl = d.lastChild;
+    const pos = document.createElement("div"); pos.className="small"; pos.style.gridColumn="2 / 4";
+    pos.innerHTML = `3D 위치(cm) X <input type="number" value="${a.px}" style="width:58px"> Y <input type="number" value="${a.py}" style="width:58px"> 앞 <input type="number" value="${a.pd}" style="width:58px">`;
+    const [ix,iy,iz] = pos.querySelectorAll("input");
+    ix.oninput=()=>a.px=parseFloat(ix.value)||0; iy.oninput=()=>a.py=parseFloat(iy.value)||0; iz.oninput=()=>a.pd=parseFloat(iz.value)||0;
+    const bDraw = document.createElement("button"); bDraw.textContent = "그리기"; bDraw.onclick = () => startDraw(a);
+    const bCal = document.createElement("button"); bCal.textContent = "보정"; bCal.onclick = () => startCalib(a);
+    const bDel = document.createElement("button"); bDel.textContent = "삭제"; bDel.onclick = () => { aois = aois.filter(x=>x!==a); renderAois(); };
+    ctl.append(bDraw, bCal, bDel); d.append(pos); box.append(d);
+  });
+  const sel = $("#valAoi"); sel.innerHTML = QUADS.concat(aois).map(a=>`<option value="${a.id}">${a.name}</option>`).join("");
+}
+function startDraw(a){ drawing = a; a.poly = []; $("#drawHint").textContent = `"${a.name}": 화면을 클릭해 꼭짓점을 찍고, Enter 또는 더블클릭으로 닫으세요.`; }
+function canvasPt(e){ const r = cv.getBoundingClientRect(); return [(e.clientX-r.left)*cv.width/r.width, (e.clientY-r.top)*cv.height/r.height]; }
+cv.addEventListener("click", e => { if(drawing) drawing.poly.push(canvasPt(e)); });
+function finishDraw(){ if(drawing){ if(drawing.poly.length<3) drawing.poly=[]; drawing=null; $("#drawHint").textContent=""; renderAois(); } }
+cv.addEventListener("dblclick", finishDraw);
+window.addEventListener("keydown", e => { if(e.key==="Enter") finishDraw(); if(e.key==="Escape" && drawing){ drawing.poly=[]; finishDraw(); } });
+
+function startCalib(a){
+  if(!running){ alert("먼저 카메라를 시작하세요."); return; }
+  calibrating = {aoi:a, until: performance.now()+2500, start: performance.now()+500, samples: []};
+}
+
+/* ---------- Geometry & features ---------- */
+const L = (lm,i,w,h) => [lm[i].x*w, lm[i].y*h];
+function bs(cats, name){ const c = cats.find(x=>x.categoryName===name); return c ? c.score : 0; }
+function faceFeatures(lm, blend, w, h){
+  const nose = L(lm,1,w,h), lc = L(lm,234,w,h), rc = L(lm,454,w,h), top = L(lm,10,w,h), chin = L(lm,152,w,h);
+  const le = L(lm,33,w,h), re = L(lm,263,w,h), mt = L(lm,13,w,h);
+  const fw = Math.hypot(rc[0]-lc[0], rc[1]-lc[1]) || 1, fh = Math.hypot(chin[0]-top[0], chin[1]-top[1]) || 1;
+  const midX = (lc[0]+rc[0])/2, eyeMid = [(le[0]+re[0])/2,(le[1]+re[1])/2];
+  const midY = (eyeMid[1]+mt[1])/2;
+  const headX = (nose[0]-midX)/fw;          // + = 코가 화면 오른쪽
+  const headY = (nose[1]-midY)/fh;          // + = 아래쪽
+  // 눈동자 중심(홍채 랜드마크 468, 473)을 눈꼬리·눈꺼풀 기준으로 정규화
+  const eyeRatio = (iris, cl, cr, up, lo) => {
+    const I=L(lm,iris,w,h), A=L(lm,cl,w,h), B=L(lm,cr,w,h), U=L(lm,up,w,h), D=L(lm,lo,w,h);
+    const ex=B[0]-A[0], ey=B[1]-A[1], len=Math.hypot(ex,ey)||1;
+    const rx=((I[0]-A[0])*ex+(I[1]-A[1])*ey)/(len*len);           // 눈꼬리 축 위 위치 0~1
+    const vh=Math.hypot(D[0]-U[0],D[1]-U[1])||1;
+    const ry=((I[0]-U[0])*(D[0]-U[0])+(I[1]-U[1])*(D[1]-U[1]))/(vh*vh); // 위 눈꺼풀→아래 눈꺼풀 0~1
+    return [rx-0.5, ry-0.5, vh/len];
+  };
+  const eA = eyeRatio(468, 33, 133, 159, 145);
+  const eB = eyeRatio(473, 362, 263, 386, 374);
+  const open = (eA[2]+eB[2])/2;                 // 눈 뜬 정도(깜빡임 판단용)
+  let irisX = (eA[0]+eB[0])/2, irisY = (eA[1]+eB[1])/2;
+  // 보조: 블렌드셰이프 눈 굴림 점수(눈동자 좌표가 흔들릴 때 안정화)
+  const cats = blend?.categories || [];
+  const bsX = (bs(cats,"eyeLookOutLeft")+bs(cats,"eyeLookInRight")) - (bs(cats,"eyeLookInLeft")+bs(cats,"eyeLookOutRight"));
+  const bsY = (bs(cats,"eyeLookDownLeft")+bs(cats,"eyeLookDownRight")) - (bs(cats,"eyeLookUpLeft")+bs(cats,"eyeLookUpRight"));
+  const eyeW = parseFloat(document.querySelector("#eyeW")?.value ?? "1");
+  const eyeX = (irisX*1.6 + bsX*0.15) * eyeW;
+  const eyeY = (irisY*1.0 + bsY*0.15) * eyeW;
+  let minX=1e9,minY=1e9,maxX=-1e9,maxY=-1e9;
+  for(const p of lm){ const x=p.x*w,y=p.y*h; if(x<minX)minX=x; if(y<minY)minY=y; if(x>maxX)maxX=x; if(y>maxY)maxY=y; }
+  return {feat:[headX, headY, eyeX, eyeY], eyeMid, box:[minX,minY,maxX-minX,maxY-minY], fw, open, blink: open<0.18,
+          eyes:[[33,133,468],[362,263,473]].map(([a,b,c])=>({a:L(lm,a,w,h),b:L(lm,b,w,h),c:L(lm,c,w,h)}))};
+}
+function inPoly(pt, poly){
+  let inside=false;
+  for(let i=0,j=poly.length-1;i<poly.length;j=i++){
+    const [xi,yi]=poly[i],[xj,yj]=poly[j];
+    if(((yi>pt[1])!==(yj>pt[1])) && (pt[0] < (xj-xi)*(pt[1]-yi)/(yj-yi)+xi)) inside=!inside;
+  }
+  return inside;
+}
+function classifyPanel(f){
+  let best=null, bd=1e9;
+  for(const a of aois){ if(!a.centroid) continue;
+    let d=0; for(let k=0;k<4;k++){ const s=Math.max(a.spread[k],0.02); d+=((f[k]-a.centroid[k])/s)**2; }
+    d=Math.sqrt(d); if(d<bd){bd=d;best=a;}
+  }
+  return (best && bd<6) ? best : null;
+}
+function classifyScene(info, w){
+  const dir=[info.feat[0]*3.2 + info.feat[2]*1.2, info.feat[1]*3.2 + info.feat[3]*1.2 + 0.15];
+  const n=Math.hypot(dir[0],dir[1])||1; const ux=dir[0]/n, uy=dir[1]/n;
+  const len = w*0.9, steps=60; const ray=[];
+  for(let s=1;s<=steps;s++){ const p=[info.eyeMid[0]+ux*len*s/steps, info.eyeMid[1]+uy*len*s/steps]; ray.push(p);
+    for(const a of aois){ if(a.poly.length>=3 && inPoly(p,a.poly)) return {aoi:a, ray, hit:p}; } }
+  return {aoi:null, ray, hit:null};
+}
+
+/* ---------- Tracking ---------- */
+function updateTracks(dets, now, w){
+  const used=new Set();
+  for(const t of tracks){
+    let bi=-1, bd=w*0.18;
+    dets.forEach((d,i)=>{ if(used.has(i)) return; const dd=Math.hypot(d.cx-t.cx,d.cy-t.cy); if(dd<bd){bd=dd;bi=i;} });
+    if(bi>=0){ used.add(bi); Object.assign(t,{cx:dets[bi].cx,cy:dets[bi].cy,lastSeen:now,info:dets[bi].info}); dets[bi].track=t; }
+  }
+  dets.forEach((d,i)=>{ if(!used.has(i)){ const t={id:nextTrackId++,cx:d.cx,cy:d.cy,firstSeen:now,lastSeen:now,dwell:{},cur:null,curSince:now,alerted:new Set(),info:d.info}; tracks.push(t); d.track=t; } });
+  tracks = tracks.filter(t => now - t.lastSeen < 1500);
+}
+
+/* ---------- Main loop ---------- */
+async function init(){
+  $("#hud").textContent = "라이브러리 불러오는 중…";
+  await loadLib();
+  $("#hud").textContent = "모델 불러오는 중…";
+  const buf = await loadModelBuffer();
+  const fs = await FilesetResolver.forVisionTasks(WASM_BASE);
+  const opts = (delegate) => ({
+    baseOptions:{ modelAssetBuffer: buf, delegate },
+    runningMode:"VIDEO", numFaces: parseInt($("#maxFaces").value)||4,
+    outputFaceBlendshapes:true, outputFacialTransformationMatrixes:true,
+    minFaceDetectionConfidence:0.5, minFacePresenceConfidence:0.5, minTrackingConfidence:0.5
+  });
+  try { landmarker = await FaceLandmarker.createFromOptions(fs, opts("GPU")); loadLog.push("GPU 가속 사용"); }
+  catch(e){ landmarker = await FaceLandmarker.createFromOptions(fs, opts("CPU")); loadLog.push("CPU로 실행"); }
+  $("#loadLog").textContent = loadLog.join("\n");
+}
+$("#srcSel").onchange = () => { if($("#srcSel").value==="file") $("#fileIn").click(); };
+$("#startBtn").onclick = async () => {
+  try{
+    if(!landmarker) await init();
+    if($("#srcSel").value==="file" && $("#fileIn").files[0]){
+      video.srcObject=null; video.src=URL.createObjectURL($("#fileIn").files[0]); video.loop=true;
+    } else {
+      const stream = await navigator.mediaDevices.getUserMedia({video:{width:{ideal:1920},height:{ideal:1080},frameRate:{ideal:30}}});
+      video.srcObject = stream;
+    }
+    await video.play(); running = true; $("#startBtn").textContent="실행 중"; loop();
+  }catch(err){ $("#hud").textContent = "시작 실패 (아래 로딩 기록 확인)"; $("#loadLog").textContent = err.message + "\n" + loadLog.join("\n") + (location.protocol==="file:" ? "\n\n※ 파일을 더블클릭해서 열었다면 로컬 파일을 못 읽습니다. 폴더에서 'python -m http.server 8000' 실행 후 http://localhost:8000/booth_gaze_demo.html 로 여세요." : ""); }
+};
+
+let fpsT=performance.now(), fpsN=0, fps=0, lastFrame=performance.now(), lastDetTime=performance.now(), lastDets=[];
+function loop(){
+  if(!running) return;
+  const now = performance.now(); const dt = Math.min((now-lastFrame)/1000, 0.2); lastFrame = now;
+  const w = video.videoWidth||1280, h = video.videoHeight||720;
+  if(cv.width!==w){ cv.width=w; cv.height=h; }
+  ctx.drawImage(video,0,0,w,h);
+  let res=null, fresh=false, accDt=0;
+  if(video.currentTime!==lastTs){ lastTs=video.currentTime; res = landmarker.detectForVideo(video, now); }
+  const mode = $("#modeSel").value;
+  let dets = [];
+  if(res && res.faceLandmarks){
+    fresh=true; accDt=Math.min((now-lastDetTime)/1000,0.3); lastDetTime=now;
+    res.faceLandmarks.forEach((lm,i)=>{
+      const info = faceFeatures(lm, res.faceBlendshapes?.[i], w, h);
+      info.mat = res.facialTransformationMatrixes?.[i]?.data || null;
+      dets.push({cx:info.box[0]+info.box[2]/2, cy:info.box[1]+info.box[3]/2, info, lm});
+    });
+    updateTracks(dets, now, w);
+    lastDets = dets;
+  } else { dets = lastDets; }
+  // privacy blur
+  if($("#blurChk").checked){
+    for(const d of dets){ const [x,y,bw,bh]=d.info.box; const px=Math.max(6,Math.round(bw/10));
+      const sx=Math.max(0,x-bw*0.1), sy=Math.max(0,y-bh*0.15), sw=Math.min(w-sx,bw*1.2), sh=Math.min(h-sy,bh*1.3);
+      ctx.imageSmoothingEnabled=false; ctx.drawImage(cv,sx,sy,sw,sh,sx,sy,sw/px,sh/px); ctx.drawImage(cv,sx,sy,sw/px,sh/px,sx,sy,sw,sh); ctx.imageSmoothingEnabled=true; }
+  }
+  // AOI polygons
+  for(const a of aois){ if(a.poly.length){ ctx.beginPath(); a.poly.forEach((p,i)=> i?ctx.lineTo(...p):ctx.moveTo(...p)); if(a!==drawing) ctx.closePath();
+      ctx.fillStyle=a.color+"33"; ctx.strokeStyle=a.color; ctx.lineWidth=3; if(a!==drawing) ctx.fill(); ctx.stroke();
+      ctx.fillStyle=a.color; ctx.font="bold 20px sans-serif"; ctx.fillText(a.name, a.poly[0][0]+6, a.poly[0][1]+22); } }
+  // per person
+  for(const d of dets){
+    const t = d.track; if(!t) continue;
+    // 흔들림 줄이기: 사람별 지수 평활, 깜빡이는 순간은 직전 값 유지
+    if(fresh){
+      const a = parseFloat($("#smooth").value);
+      if(!t.sf) t.sf = d.info.feat.slice();
+      else if(!d.info.blink) t.sf = t.sf.map((v,k)=> v*(1-a) + d.info.feat[k]*a);
+      d.info.feat = t.sf.slice();
+    }
+    let target=null, ray=null;
+    if(fresh || !d.qv) d.qv = qvec(d,t);
+    if(mode==="b3d"){
+      const g = gaze3d(d, t);
+      if(g){ t.g3 = g; target = g.hit;
+        if(fresh && lensCal && lensCal.collecting && d===largest(dets)) lensCal.samples.push([g.rawYaw - g.toCamYaw, g.rawPitch - g.toCamPitch]);
+        if(fresh && distCal && d===largest(dets)) distCal.samples.push(g.rawDist);
+        if(fresh){ (t.pos3 ||= []).push([g.H[0], g.H[2]]); if(t.pos3.length>300) t.pos3.shift(); }
+      }
+    }
+    else if(mode==="quad"){
+      if(quadModel){ const r = classifyQuad(t, d.qv); target=r.quad; t.qs=[r.sx,r.sy]; }
+      if(fresh && quadCal && quadCal.collecting && d===largest(dets)) quadCal.samples[QUADS[quadCal.step].id].push(d.qv.slice());
+    }
+    else if(mode==="panel"){ target = classifyPanel(d.info.feat); }
+    else { const r = classifyScene(d.info, w); target=r.aoi; ray=r.ray; }
+    t.target = target;
+    // dwell accounting
+    if(target && fresh){ t.dwell[target.id]=(t.dwell[target.id]||0)+accDt; totals[target.id]=(totals[target.id]||0)+accDt; }
+    if((target?.id||null)!==(t.cur?.id||null)){ t.cur=target; t.curSince=now; }
+    const curSec = t.cur ? (now - t.curSince)/1000 : 0;
+    const thr = parseFloat($("#alertSec").value)||6;
+    if(t.cur && curSec>=thr && !t.alerted.has(t.cur.id)){ t.alerted.add(t.cur.id); pushAlert(t, t.cur, curSec); }
+    // draw
+    const col = target ? target.color : "#8b949e";
+    if($("#meshChk").checked){ const du=new DrawingUtils(ctx); du.drawConnectors(d.lm, FaceLandmarker.FACE_LANDMARKS_TESSELATION, {color:"#ffffff22", lineWidth:1}); }
+    const [x,y,bw,bh]=d.info.box;
+    ctx.strokeStyle=col; ctx.lineWidth=3; ctx.strokeRect(x,y,bw,bh);
+    if(ray){ ctx.beginPath(); ctx.moveTo(...d.info.eyeMid); ray.forEach(p=>ctx.lineTo(...p)); ctx.strokeStyle=col+"cc"; ctx.lineWidth=4; ctx.setLineDash([10,8]); ctx.stroke(); ctx.setLineDash([]); }
+    else { const f=d.info.feat; const ex=d.info.eyeMid[0]+(f[0]*3.2+f[2])*d.info.fw*2.2, ey=d.info.eyeMid[1]+(f[1]*3.2+f[3]+0.15)*d.info.fw*2.2;
+      ctx.beginPath(); ctx.moveTo(...d.info.eyeMid); ctx.lineTo(ex,ey); ctx.strokeStyle=col; ctx.lineWidth=4; ctx.stroke(); }
+    ctx.fillStyle="rgba(0,0,0,.7)"; ctx.fillRect(x, y-30, Math.max(bw,170), 26);
+    ctx.fillStyle=col; ctx.font="bold 16px sans-serif";
+    ctx.fillText(`#${t.id} ${target?target.name:"영역 밖"} ${target?curSec.toFixed(1)+"s":""}`, x+6, y-11);
+    // calibration & validation sampling
+    if(fresh && calibrating && now>calibrating.start && d===largest(dets)) calibrating.samples.push(d.info.feat.slice());
+    if(fresh && validating && d===largest(dets)) { validating.n++; if(target && target.id===validating.aoi.id) validating.hit++; }
+  }
+  if(mode==="quad") drawQuadOverlay(dets, now, w, h, fresh);
+  if(mode==="b3d"){ stepCal3d(now, w, h); drawMap3d(dets); }
+  // 눈 확대 보기(가장 가까운 사람): 눈동자 중심이 제대로 잡히는지 확인용
+  if($("#eyeZoom").checked && dets.length){
+    const d = largest(dets); const zw=240, zh=110;
+    d.info.eyes.forEach((e,k)=>{
+      const cx=(e.a[0]+e.b[0])/2, cy=(e.a[1]+e.b[1])/2, ew=Math.hypot(e.b[0]-e.a[0],e.b[1]-e.a[1])*1.6, eh=ew*0.55;
+      const ox=w-zw*(2-k)-10*(2-k), oy=10;
+      ctx.drawImage(video, cx-ew/2, cy-eh/2, ew, eh, ox, oy, zw, zh);
+      ctx.strokeStyle="#fff"; ctx.lineWidth=2; ctx.strokeRect(ox,oy,zw,zh);
+      const map = p => [ox+(p[0]-(cx-ew/2))/ew*zw, oy+(p[1]-(cy-eh/2))/eh*zh];
+      const A=map(e.a), B=map(e.b), C=map(e.c);
+      ctx.fillStyle="#58a6ff"; [A,B].forEach(p=>{ctx.beginPath();ctx.arc(p[0],p[1],4,0,7);ctx.fill();});
+      ctx.fillStyle="#f85149"; ctx.beginPath(); ctx.arc(C[0],C[1],6,0,7); ctx.fill();
+    });
+    ctx.fillStyle="rgba(0,0,0,.6)"; ctx.fillRect(w-2*zw-20, 10+zh, 2*zw+10, 24);
+    ctx.fillStyle="#fff"; ctx.font="14px sans-serif";
+    ctx.fillText(`눈동자 X ${d.info.feat[2].toFixed(2)}  Y ${d.info.feat[3].toFixed(2)}  눈뜸 ${d.info.open.toFixed(2)}${d.info.blink?" (깜빡임)":""}`, w-2*zw-14, 27+zh);
+  }
+  // calibration progress
+  if(calibrating){
+    const left = Math.max(0,(calibrating.until-now)/1000);
+    ctx.fillStyle="rgba(0,0,0,.6)"; ctx.fillRect(0,h-60,w,60); ctx.fillStyle="#fff"; ctx.font="bold 24px sans-serif";
+    ctx.fillText(`"${calibrating.aoi.name}"을(를) 바라보세요… ${left.toFixed(1)}초`, 20, h-22);
+    if(now>calibrating.until) finishCalib();
+  }
+  if(validating){
+    const left=Math.max(0,(validating.until-now)/1000);
+    ctx.fillStyle="rgba(0,0,0,.6)"; ctx.fillRect(0,h-60,w,60); ctx.fillStyle="#fff"; ctx.font="bold 24px sans-serif";
+    ctx.fillText(`검증: "${validating.aoi.name}"을(를) 계속 보세요… ${left.toFixed(1)}초`, 20, h-22);
+    if(now>validating.until) finishVal();
+  }
+  // fps
+  fpsN++; if(now-fpsT>1000){ fps=fpsN; fpsN=0; fpsT=now; renderSide(); }
+  $("#hud").textContent = `${fps} fps · 인원 ${dets.length} · 모드: ${mode==="b3d"?"3D 부스":mode==="quad"?"4분할":mode==="panel"?"패널 정면":"CCTV 장면"}`;
+  requestAnimationFrame(loop);
+}
+const largest = ds => ds.reduce((a,b)=> (a.info.box[2]>b.info.box[2]?a:b));
+
+/* ---------- 3D 부스 모드 ----------
+   좌표계 V(방문객 기준): X=방문객 오른쪽 +, Y=위 +, D=카메라로부터의 거리(방문객 쪽 +). 카메라 렌즈 = (0,0,0).
+   MediaPipe 변환행렬(열 우선 4x4): 회전 R과 카메라 기준 머리 위치 T(대략 cm)를 줌. */
+let distScale = 1, yawBias = 0, pitchBias = 0, lensCal = null, distCal = null;
+const R2D = 180/Math.PI, D2R = Math.PI/180;
+function gaze3d(d, t){
+  const m = d.info.mat; if(!m) return null;
+  const sx = $("#flipX").checked ? 1 : -1, sy = $("#flipY").checked ? -1 : 1;
+  const tx=m[12], ty=m[13], tz=m[14], sz = tz<0 ? -1 : 1;
+  const H = [sx*tx*distScale, sy*ty*distScale, Math.abs(tz)*distScale];          // 머리 위치 (cm)
+  let f = [m[8], m[9], m[10]];                                                       // 얼굴 정면축 = R·(0,0,1)
+  let fV = [sx*f[0], sy*f[1], f[2]*sz];
+  if(fV[2] > 0) fV = fV.map(v=>-v);                                                  // 카메라 쪽을 향하도록(D 감소 방향)
+  let yaw = Math.atan2(fV[0], -fV[2])*R2D, pitch = Math.atan2(fV[1], Math.hypot(fV[0], fV[2]))*R2D;
+  const eyeDeg = parseFloat($("#eyeDeg").value), ew = Math.max(parseFloat($("#eyeW").value),0.1);
+  // 눈동자: 이미지 오른쪽으로 치우침 = 방문객의 왼쪽을 봄 → X 감소. (반전 체크 시 함께 뒤집힘)
+  const rawYaw = yaw + sx*(d.info.feat[2]/ew)*eyeDeg;
+  const rawPitch = pitch - (d.info.feat[3]/ew)*eyeDeg*0.6;
+  // 사람별 평활
+  t.sy3 = t.sy3==null ? rawYaw : t.sy3*0.65 + rawYaw*0.35;
+  t.sp3 = t.sp3==null ? rawPitch : t.sp3*0.65 + rawPitch*0.35;
+  const Y = t.sy3 + yawBias, P = t.sp3 + pitchBias;
+  const r = [Math.sin(Y*D2R)*Math.cos(P*D2R), Math.sin(P*D2R), -Math.cos(Y*D2R)*Math.cos(P*D2R)]; // 시선 단위벡터
+  // 카메라를 향한 방향(렌즈 보정용)
+  const toCamYaw = Math.atan2(-H[0], H[2])*R2D, toCamPitch = Math.atan2(-H[1], Math.hypot(H[0],H[2]))*R2D;
+  // 제품 판정: 시선과 (제품-머리) 벡터 사이 각도가 가장 작은 제품
+  const tol = parseFloat($("#tolDeg").value); let hit=null, best=1e9;
+  for(const a of aois){ if(a.px==null) continue;
+    const v=[a.px-H[0], a.py-H[1], a.pd-H[2]], n=Math.hypot(...v)||1;
+    const ang = Math.acos(Math.max(-1,Math.min(1,(v[0]*r[0]+v[1]*r[1]+v[2]*r[2])/n)))*R2D;
+    a._ang = ang; if(ang<best){best=ang; hit=a;} }
+  if(best>tol) hit=null;
+  return {H, r, yaw:Y, pitch:P, rawYaw:t.sy3, rawPitch:t.sp3, toCamYaw, toCamPitch, rawDist:Math.abs(tz), hit, best};
+}
+$("#tolDeg").oninput = () => $("#tolVal").textContent = $("#tolDeg").value+"°";
+$("#distCalBtn").onclick = () => { if(!running) return alert("먼저 카메라를 시작하세요."); $("#modeSel").value="b3d"; distCal={until:performance.now()+2000, samples:[]}; say("카메라에서 1미터 떨어져 서 주세요"); };
+$("#lensCalBtn").onclick = () => { if(!running) return alert("먼저 카메라를 시작하세요."); $("#modeSel").value="b3d"; lensCal={start:performance.now()+800, until:performance.now()+2800, collecting:false, samples:[]}; say("카메라 렌즈를 바라보세요"); };
+function stepCal3d(now, w, h){
+  if(distCal){ banner(w,h,"카메라에서 1m 떨어져 정면으로 서 주세요… "+Math.max(0,(distCal.until-now)/1000).toFixed(1)+"초");
+    if(now>distCal.until){ const s=distCal.samples; distCal=null;
+      if(s.length<5){ say("얼굴이 안 잡혔습니다"); return; }
+      const med=s.sort((a,b)=>a-b)[Math.floor(s.length/2)]; distScale = 100/med; say("거리 보정 완료"); } }
+  if(lensCal){ lensCal.collecting = now>lensCal.start;
+    banner(w,h,"카메라 렌즈를 바라보세요… "+Math.max(0,(lensCal.until-now)/1000).toFixed(1)+"초");
+    if(now>lensCal.until){ const s=lensCal.samples; lensCal=null;
+      if(s.length<5){ say("얼굴이 안 잡혔습니다"); return; }
+      const med=k=>s.map(x=>x[k]).sort((a,b)=>a-b)[Math.floor(s.length/2)];
+      yawBias = -med(0); pitchBias = -med(1); say("렌즈 기준 보정 완료"); } }
+}
+function banner(w,h,text){ ctx.fillStyle="rgba(0,0,0,.65)"; ctx.fillRect(0,h-64,w,64); ctx.fillStyle="#fff"; ctx.font="bold 26px sans-serif"; ctx.fillText(text,20,h-22); }
+
+const mc = document.querySelector("#map3d"), mctx = mc.getContext("2d");
+function drawMap3d(dets){
+  const W=mc.width, Hh=mc.height; mctx.clearRect(0,0,W,Hh);
+  const half=W/2, tot=Object.values(totals).reduce((a,b)=>a+b,0)||1;
+  // ---- 위에서 본 모습: 가로=X(-200~200cm), 세로=거리(0~300cm, 아래가 카메라)
+  const tx = x => half/2 + x/200*(half/2-30), tz = dd => Hh-30 - dd/300*(Hh-60);
+  mctx.strokeStyle="#30363d"; mctx.lineWidth=1;
+  for(let dd=0; dd<=300; dd+=50){ mctx.beginPath(); mctx.moveTo(tx(-200),tz(dd)); mctx.lineTo(tx(200),tz(dd)); mctx.stroke();
+    mctx.fillStyle="#8b949e"; mctx.font="11px sans-serif"; mctx.fillText(dd+"cm", tx(-200)+2, tz(dd)-3); }
+  mctx.fillStyle="#fff"; mctx.font="bold 13px sans-serif"; mctx.fillText("위에서 본 부스", 10, 18);
+  // 카메라
+  mctx.fillStyle="#e6edf3"; mctx.beginPath(); mctx.arc(tx(0),tz(0),8,0,7); mctx.fill(); mctx.fillText("카메라", tx(0)-20, tz(0)+22);
+  // 서 있던 위치 흔적
+  for(const t of tracks){ if(!t.pos3) continue; mctx.fillStyle="rgba(88,166,255,.10)"; t.pos3.forEach(p=>{ mctx.beginPath(); mctx.arc(tx(p[0]),tz(p[1]),6,0,7); mctx.fill(); }); }
+  // 제품
+  const drawProd = (a, X, Yc, label=true) => { const share=(totals[a.id]||0)/tot, r=10+share*40;
+    mctx.fillStyle=a.color+"55"; mctx.beginPath(); mctx.arc(X,Yc,r,0,7); mctx.fill();
+    mctx.strokeStyle=a.color; mctx.lineWidth=3; mctx.beginPath(); mctx.arc(X,Yc,10,0,7); mctx.stroke();
+    if(label){ mctx.fillStyle="#fff"; mctx.font="bold 12px sans-serif"; mctx.fillText(`${a.name} ${(totals[a.id]||0).toFixed(0)}s`, X-30, Yc-16); } };
+  aois.forEach(a=>{ if(a.px!=null) drawProd(a, tx(a.px), tz(a.pd)); });
+  // ---- 정면(방문객 쪽에서 카메라를 볼 때): 가로=X, 세로=Y(-100~100cm)
+  const fx = x => half + half/2 + x/200*(half/2-30), fy = y => Hh/2 - y/100*(Hh/2-40);
+  mctx.strokeStyle="#30363d"; mctx.strokeRect(half+10,30,half-20,Hh-50);
+  mctx.fillStyle="#fff"; mctx.font="bold 13px sans-serif"; mctx.fillText("방문객 쪽에서 본 정면", half+10, 18);
+  mctx.fillStyle="#e6edf3"; mctx.beginPath(); mctx.arc(fx(0),fy(0),7,0,7); mctx.fill();
+  aois.forEach(a=>{ if(a.px!=null) drawProd(a, fx(a.px), fy(a.py)); });
+  // ---- 사람별 위치와 시선
+  for(const d of dets){ const t=d.track; if(!t||!t.g3) continue; const g=t.g3, col=g.hit?g.hit.color:"#8b949e";
+    // 위에서: 머리 → 시선 광선
+    const L=Math.max(60, g.H[2]+40), end=[g.H[0]+g.r[0]*L, g.H[2]+g.r[2]*L];
+    mctx.strokeStyle=col; mctx.lineWidth=3; mctx.setLineDash([8,6]); mctx.beginPath(); mctx.moveTo(tx(g.H[0]),tz(g.H[2])); mctx.lineTo(tx(end[0]),tz(end[1])); mctx.stroke(); mctx.setLineDash([]);
+    mctx.fillStyle=col; mctx.beginPath(); mctx.arc(tx(g.H[0]),tz(g.H[2]),9,0,7); mctx.fill();
+    mctx.fillStyle="#fff"; mctx.font="bold 12px sans-serif"; mctx.fillText(`#${t.id}${g.hit?" → "+g.hit.name:""}`, tx(g.H[0])+12, tz(g.H[2])+4);
+    // 정면: 시선이 카메라 면(D=0)과 만나는 점
+    if(g.r[2]<-0.05){ const s=-g.H[2]/g.r[2], px=g.H[0]+g.r[0]*s, py=g.H[1]+g.r[1]*s;
+      mctx.strokeStyle=col; mctx.lineWidth=3; mctx.beginPath(); mctx.arc(fx(Math.max(-200,Math.min(200,px))),fy(Math.max(-100,Math.min(100,py))),14,0,7); mctx.stroke();
+      mctx.beginPath(); mctx.moveTo(fx(px)-20,fy(py)); mctx.lineTo(fx(px)+20,fy(py)); mctx.moveTo(fx(px),fy(py)-20); mctx.lineTo(fx(px),fy(py)+20); mctx.stroke(); }
+  }
+  // 진단
+  const d0 = dets.length ? largest(dets) : null, g0 = d0?.track?.g3;
+  $("#diag").textContent = g0 ? `진단(가장 가까운 사람): 머리 X ${g0.H[0].toFixed(0)}cm · Y ${g0.H[1].toFixed(0)}cm · 거리 ${g0.H[2].toFixed(0)}cm · 시선 좌우 ${g0.yaw.toFixed(0)}° · 상하 ${g0.pitch.toFixed(0)}° · 판정 ${g0.hit?g0.hit.name:"없음"} (최소 각도차 ${g0.best.toFixed(0)}°) · 거리배율 ${distScale.toFixed(2)}`
+                             : "진단: 얼굴 없음";
+}
+
+/* ---------- 4분할 모드 ---------- */
+const QUADS=[{id:"q0",name:"왼쪽 위",color:"#58a6ff",ix:0,iy:0},{id:"q1",name:"오른쪽 위",color:"#3fb950",ix:1,iy:0},
+             {id:"q2",name:"왼쪽 아래",color:"#f778ba",ix:0,iy:1},{id:"q3",name:"오른쪽 아래",color:"#d29922",ix:1,iy:1}];
+let quadModel=null, quadCal=null, quadHist=[], spoken=null, cand=null, candSince=0;
+// 특징: [머리X, 눈동자X, 머리Y, 눈동자Y, 눈뜬정도] — 아래를 보면 눈꺼풀이 내려와 눈뜬정도가 줄어드는 점을 위아래 판단에 활용
+function qvec(d,t){ const f=d.info.feat; t.so = (t.so==null)? d.info.open : t.so*0.7 + d.info.open*0.3; return [f[0],f[2],f[1],f[3],t.so]; }
+function fitAxis(A,B,idx){
+  const mean=S=>idx.map(k=>S.reduce((s,v)=>s+v[k],0)/S.length);
+  const mA=mean(A), mB=mean(B), all=A.concat(B);
+  const vr=idx.map((k,j)=>{const m=(mA[j]+mB[j])/2; return all.reduce((s,v)=>s+(v[k]-m)**2,0)/all.length+1e-5;});
+  const wv=idx.map((k,j)=>(mB[j]-mA[j])/vr[j]);
+  const proj=v=>idx.reduce((s,k,j)=>s+wv[j]*v[k],0);
+  const pA=A.map(proj), pB=B.map(proj), avg=a=>a.reduce((x,y)=>x+y,0)/a.length;
+  const mid=(avg(pA)+avg(pB))/2;
+  const sdA=Math.sqrt(avg(pA.map(p=>(p-avg(pA))**2))), sdB=Math.sqrt(avg(pB.map(p=>(p-avg(pB))**2)));
+  const sd=Math.max((sdA+sdB)/2, Math.abs(avg(pB)-avg(pA))/6, 1e-6);
+  return {idx,wv,mid,sd,sep:Math.abs(avg(pB)-avg(pA))/sd};
+}
+const axisScore=(ax,v)=>(ax.idx.reduce((s,k,j)=>s+ax.wv[j]*v[k],0)-ax.mid)/ax.sd;
+function classifyQuad(t,v){
+  const sx=axisScore(quadModel.x,v), sy=axisScore(quadModel.y,v), m=parseFloat($("#quadMargin").value);
+  if(t.qx==null) t.qx = sx>0?1:0; else if(t.qx===0 && sx>m) t.qx=1; else if(t.qx===1 && sx<-m) t.qx=0;
+  if(t.qy==null) t.qy = sy>0?1:0; else if(t.qy===0 && sy>m) t.qy=1; else if(t.qy===1 && sy<-m) t.qy=0;
+  return {quad:QUADS[t.qy*2+t.qx], sx, sy};
+}
+function say(text){ if(!$("#speakChk").checked || !window.speechSynthesis) return; speechSynthesis.cancel(); const u=new SpeechSynthesisUtterance(text); u.lang="ko-KR"; u.rate=1.15; speechSynthesis.speak(u); }
+$("#quadCalBtn").onclick = () => {
+  if(!running){ alert("먼저 카메라를 시작하세요."); return; }
+  $("#modeSel").value="quad";
+  quadCal={step:0, collecting:false, phaseEnd:performance.now()+1200, samples:{q0:[],q1:[],q2:[],q3:[]}};
+  say("보정을 시작합니다. "+QUADS[0].name+"를 보세요");
+};
+function stepQuadCal(now){
+  const c=quadCal; if(now<c.phaseEnd) return;
+  if(!c.collecting){ c.collecting=true; c.phaseEnd=now+2200; return; }
+  c.collecting=false; c.step++;
+  if(c.step<4){ c.phaseEnd=now+1200; say(QUADS[c.step].name+"를 보세요"); return; }
+  const S=c.samples; quadCal=null;
+  if(Object.values(S).some(a=>a.length<6)){ $("#quadInfo").textContent="얼굴이 충분히 안 잡혔습니다. 다시 보정하세요."; say("다시 보정해주세요"); return; }
+  quadModel={ x: fitAxis(S.q0.concat(S.q2), S.q1.concat(S.q3), [0,1]), y: fitAxis(S.q0.concat(S.q1), S.q2.concat(S.q3), [2,3,4]) };
+  const q=s=> s>=3?"좋음":s>=1.5?"보통":"약함";
+  $("#quadInfo").innerHTML=`보정 완료 · 좌우 구분 ${quadModel.x.sep.toFixed(1)} (${q(quadModel.x.sep)}) · 위아래 구분 ${quadModel.y.sep.toFixed(1)} (${q(quadModel.y.sep)})`
+    + (quadModel.y.sep<1.5?`<br>위아래가 약하면: 화면 위끝·아래끝을 확실히 보고, 카메라를 눈높이보다 약간 아래에 두세요.`:"");
+  say("보정 완료");
+  tracks.forEach(t=>{t.qx=null;t.qy=null;});
+}
+function drawQuadOverlay(dets, now, w, h, fresh){
+  if(quadCal) stepQuadCal(now);
+  ctx.strokeStyle="rgba(255,255,255,.5)"; ctx.lineWidth=2; ctx.setLineDash([12,10]);
+  ctx.beginPath(); ctx.moveTo(w/2,0); ctx.lineTo(w/2,h); ctx.moveTo(0,h/2); ctx.lineTo(w,h/2); ctx.stroke(); ctx.setLineDash([]);
+  ctx.font="bold 18px sans-serif";
+  QUADS.forEach(q=>{ ctx.fillStyle=q.color+"aa"; ctx.fillText(q.name, q.ix*w/2+14, q.iy*h/2+28); });
+  if(quadCal){
+    const q=QUADS[quadCal.step]; const x=q.ix*w/2, y=q.iy*h/2;
+    ctx.fillStyle=q.color+(quadCal.collecting?"66":"33"); ctx.fillRect(x,y,w/2,h/2);
+    ctx.fillStyle="#fff"; ctx.font="bold 40px sans-serif";
+    ctx.fillText((quadCal.collecting?"보는 중… ":"준비: ")+q.name, x+30, y+h/4);
+    return;
+  }
+  if(!quadModel){ ctx.fillStyle="#fff"; ctx.font="bold 28px sans-serif"; ctx.fillText("'4분할 보정 시작'을 누르세요", 30, h-30); return; }
+  if(!dets.length) return;
+  const d=largest(dets), t=d.track; if(!t || !t.target) return;
+  const q=t.target, x=q.ix*w/2, y=q.iy*h/2;
+  ctx.fillStyle=q.color+"40"; ctx.fillRect(x,y,w/2,h/2);
+  ctx.strokeStyle=q.color; ctx.lineWidth=8; ctx.strokeRect(x+4,y+4,w/2-8,h/2-8);
+  ctx.fillStyle="#fff"; ctx.font="bold 56px sans-serif"; ctx.fillText(q.name, x+30, y+h/4+20);
+  if(t.qs){ const cl=v=>Math.max(-2,Math.min(2,v)); const px=w*(0.5+0.22*cl(t.qs[0])), py=h*(0.5+0.22*cl(t.qs[1]));
+    ctx.fillStyle="#fff"; ctx.beginPath(); ctx.arc(px,py,14,0,7); ctx.fill(); ctx.strokeStyle=q.color; ctx.lineWidth=5; ctx.stroke(); }
+  // 소리 안내: 0.4초 이상 유지되면 말해줌
+  if(q.id!==cand){ cand=q.id; candSince=now; }
+  else if(cand!==spoken && now-candSince>400){ spoken=cand; say(q.name); }
+  // 최근 20초 기록 띠
+  if(fresh){ quadHist.push({t:now,q}); while(quadHist.length && now-quadHist[0].t>20000) quadHist.shift(); }
+  const by=h-26; ctx.fillStyle="rgba(0,0,0,.6)"; ctx.fillRect(0,by-4,w,30);
+  quadHist.forEach((e,i)=>{ const nx=i+1<quadHist.length?quadHist[i+1].t:now; const x0=w*(1-(now-e.t)/20000), x1=w*(1-(now-nx)/20000);
+    ctx.fillStyle=e.q.color; ctx.fillRect(x0,by,Math.max(1,x1-x0),18); });
+  ctx.fillStyle="#fff"; ctx.font="12px sans-serif"; ctx.fillText("최근 20초", 6, by-8);
+}
+
+function finishCalib(){
+  const c=calibrating; calibrating=null;
+  if(c.samples.length<8){ alert("얼굴이 충분히 잡히지 않았습니다. 다시 보정해주세요."); return; }
+  const k=4, mean=Array(k).fill(0), sd=Array(k).fill(0);
+  c.samples.forEach(s=>s.forEach((v,i)=>mean[i]+=v/c.samples.length));
+  c.samples.forEach(s=>s.forEach((v,i)=>sd[i]+=(v-mean[i])**2/c.samples.length));
+  c.aoi.centroid=mean; c.aoi.spread=sd.map(v=>Math.sqrt(v)+0.03);
+  renderAois();
+}
+
+/* ---------- Side panels ---------- */
+function aoiById(id){ return aois.find(a=>a.id==id) || QUADS.find(q=>q.id==id); }
+function renderSide(){
+  const now=performance.now();
+  $("#people").innerHTML = tracks.length ? tracks.map(t=>{
+    const stay=((now-t.firstSeen)/1000).toFixed(0);
+    const items=Object.entries(t.dwell).sort((a,b)=>b[1]-a[1]);
+    const max=Math.max(1,...items.map(x=>x[1]));
+    return `<div class="person"><b>방문객 #${t.id}</b> · 체류 ${stay}초 · 지금 ${t.cur?t.cur.name:"영역 밖"}
+      ${items.map(([id,s])=>{const a=aoiById(id); if(!a) return ""; return `<div class="small">${a.name} ${s.toFixed(1)}초</div><div class="bar" style="width:${(s/max*100).toFixed(0)}%;background:${a.color}"></div>`}).join("")}</div>`;
+  }).join("") : "아직 없음";
+  const tot=Object.entries(totals).sort((a,b)=>b[1]-a[1]); const m=Math.max(1,...tot.map(x=>x[1]));
+  $("#totals").innerHTML = tot.length ? tot.map(([id,s])=>{const a=aoiById(id); if(!a) return ""; return `<div>${a.name} ${s.toFixed(1)}초</div><div class="bar" style="width:${(s/m*100).toFixed(0)}%;background:${a.color}"></div>`}).join("") : "-";
+}
+function pushAlert(t, a, sec){
+  const box=$("#alerts"); if(box.textContent==="알림 없음") box.innerHTML="";
+  const d=document.createElement("div"); d.className="alert";
+  d.innerHTML=`<b>방문객 #${t.id}</b>이(가) <b style="color:${a.color}">${a.name}</b>을(를) ${sec.toFixed(0)}초째 보는 중<br><span class="small">→ 다가가서 "${a.name} 관련해서 궁금한 점 있으세요?"</span>`;
+  box.prepend(d); while(box.children.length>5) box.lastChild.remove();
+}
+
+/* ---------- CRM link ---------- */
+$("#scanBtn").onclick = () => {
+  const id=$("#badge").value.trim(); if(!id) return;
+  if(!tracks.length){ alert("화면에 사람이 없습니다."); return; }
+  const now=performance.now();
+  const t=tracks.reduce((a,b)=> (now-a.firstSeen > now-b.firstSeen ? a : b));
+  const top=Object.entries(t.dwell).sort((a,b)=>b[1]-a[1])[0];
+  const a= top ? aoiById(top[0]) : null;
+  crmRows.unshift({id, prod: a?a.name:"(관찰 없음)", sec: top?top[1]:0, stay:(now-t.firstSeen)/1000, track:t.id});
+  $("#crm tbody").innerHTML = crmRows.map(r=>`<tr><td>${r.id}<div class="small">#${r.track}</div></td><td>${r.prod}</td><td>${r.sec.toFixed(1)}초</td><td>${r.stay.toFixed(0)}초</td></tr>`).join("");
+  $("#badge").value="";
+};
+
+/* ---------- Validation ---------- */
+$("#valBtn").onclick = () => {
+  const a=aoiById($("#valAoi").value); if(!a||!running){ alert("카메라 시작과 영역 추가가 필요합니다."); return; }
+  validating={aoi:a, dist:$("#valDist").value, mode:$("#modeSel").value, until:performance.now()+5000, n:0, hit:0};
+};
+function finishVal(){
+  const v=validating; validating=null;
+  const acc = v.n? (v.hit/v.n*100):0;
+  const tr=document.createElement("tr");
+  tr.innerHTML=`<td>${v.aoi.name}</td><td>${v.dist}</td><td>${v.mode==="b3d"?"3D":v.mode==="quad"?"4분할":v.mode==="panel"?"정면":"장면"}</td><td><b>${acc.toFixed(0)}%</b></td><td>${v.n}</td>`;
+  $("#valTbl tbody").prepend(tr);
+}
+
+/* defaults */
+["GPUBASE","AgentBase","ModelBase","NADIA-ANE"].forEach(addAoi);
+</script>
+</body>
+</html>

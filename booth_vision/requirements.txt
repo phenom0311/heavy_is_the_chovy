@@ -1,0 +1,13 @@
+# PyTorch는 먼저 설치 (GPU면 https://pytorch.org 에서 CUDA 버전 명령 사용)
+# pip install torch torchvision
+numpy
+opencv-python
+gradio>=4.40
+plotly
+matplotlib
+huggingface_hub
+# ① 공간 스캔
+git+https://github.com/microsoft/MoGe.git
+git+https://github.com/facebookresearch/sam2.git
+# ② 시선 추적
+git+https://github.com/edavalosanaya/L2CS-Net.git@main

@@ -1,0 +1,46 @@
+{
+  "units": "cm",
+  "frame": "visitor: X=visitor right, Y=up, D=toward visitor; origin=front camera lens",
+  "objects": [
+    {
+      "name": "GPUBASE",
+      "kind": "세로면(패널·모니터·포스터)",
+      "x": -90,
+      "y": 15,
+      "d": 0,
+      "w": 50,
+      "h": 70,
+      "depth": 5
+    },
+    {
+      "name": "AgentBase",
+      "kind": "세로면(패널·모니터·포스터)",
+      "x": -35,
+      "y": 15,
+      "d": 0,
+      "w": 40,
+      "h": 60,
+      "depth": 5
+    },
+    {
+      "name": "ModelBase",
+      "kind": "세로면(패널·모니터·포스터)",
+      "x": 35,
+      "y": 15,
+      "d": 0,
+      "w": 40,
+      "h": 60,
+      "depth": 5
+    },
+    {
+      "name": "NADIA-ANE",
+      "kind": "세로면(패널·모니터·포스터)",
+      "x": 90,
+      "y": 15,
+      "d": 0,
+      "w": 50,
+      "h": 70,
+      "depth": 5
+    }
+  ]
+}

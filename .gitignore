@@ -1,0 +1,12 @@
+.venv/
+.cache/
+models/
+web_demo/face_landmarker.task
+booth_vision/booth_layout.json
+booth_vision/runtime/
+__pycache__/
+data/
+*.xlsx
+.env
+web_demo/*.zip
+web_demo/mediapipe/

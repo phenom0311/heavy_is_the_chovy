@@ -1,0 +1,9 @@
+# 폴더별 리뷰 담당 (PR 시 자동 지정)
+/booth_vision/scan/     @J0MinPark
+/booth_vision/gaze/     @jkzk1397
+/booth_vision/common/   @jkzk1397
+/contracts/             @jkzk1397
+/web_demo/              @phenom0311
+/dashboard/             @phenom0311
+/docs/                  @jjaeseo
+/analysis/              @jjaeseo
