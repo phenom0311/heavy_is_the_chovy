@@ -99,10 +99,10 @@ document.addEventListener('DOMContentLoaded', () => {
     </section>
     <footer class="info-footer"><span>부스 시선 레이더 <span aria-hidden="true">/</span> 글로벌융합학부 AI+X 해커톤</span><button type="button" data-open-page="live">실시간 데모로 이동 <span aria-hidden="true">↗</span></button></footer>`;
   const team=[
-    {name:'정재서',roles:['팀장','아이디어 기획','PPT 제작','발표'],aside:'무관(ㅋㅋ)'},
+    {name:'정재서',roles:['팀장','아이디어 기획','PPT 제작','발표','무관']},
     {name:'김혜중',roles:['AI 튜닝','오케스트레이터']},
     {name:'주현상',roles:['AI 튜닝','웹사이트 개발','개발 환경 셋팅']},
-    {name:'박정민',roles:['아이디어 기획','AI 튜닝','개발 보조']}
+    {name:'박정민',roles:['아이디어 기획','오브젝트 인식·패널 자동화']}
   ];
   team.forEach(member=>{
     const article=document.createElement('article');article.className='info-team-member';
