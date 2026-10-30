@@ -15,6 +15,8 @@ document.addEventListener('DOMContentLoaded', () => {
   const heading=document.createElement('div');heading.className='service-heading';
   heading.innerHTML='<div><p class="service-eyebrow">LIVE OBSERVATION</p><h2 id="service-title">실시간 관찰</h2><p id="service-description">정면 웹캠으로 방문객의 시선과 영역별 응시 시간을 확인하세요.</p></div><div class="service-actions"></div>';
   heading.querySelector('.service-actions').append($('#startBtn'));
+  const exportButton=document.createElement('button');exportButton.type='button';exportButton.id='exportCsvBtn';exportButton.textContent='분석 결과 CSV';exportButton.disabled=true;exportButton.title='응시 기록이 생기면 다운로드할 수 있습니다.';
+  heading.querySelector('.service-actions').prepend(exportButton);
   main.before(heading);
   const camera=document.createElement('section');camera.className='service-camera card';
   camera.innerHTML='<div class="service-card-heading"><h3>시선 추적 화면</h3><span>정면 웹캠</span></div>';
@@ -34,11 +36,24 @@ document.addEventListener('DOMContentLoaded', () => {
   const interests=document.createElement('div');interests.className='card service-interests';
   interests.innerHTML='<div class="service-card-heading"><h3>제품별 응시 기록</h3><span>자동 갱신</span></div><p class="service-caption">제품으로 판별된 전체 응시 시간 중 각 제품의 비중</p><div id="customerProducts"></div><p class="service-record-note" id="customerSummary">제품을 바라보면 관찰 기록이 여기에 쌓입니다.</p>';
   // Preserve the original scan controls and handlers, but omit manual CRM entry in the one-person demo.
-  cards.crm.hidden=true;customers.append(profile,interests,cards.crm);
+  const insights=document.createElement('div');insights.className='card service-insights';
+  insights.innerHTML='<div class="service-card-heading"><h3>관측 인사이트</h3><span>규칙 기반 요약</span></div><div id="insightSummary"><p>응시 기록이 쌓이면 관측 요약을 표시합니다.</p></div><h4>추천 변경사항 · 비교 실험</h4><ol id="insightRecommendations"></ol><p class="service-caption">관측 사실과 개선 제안을 구분합니다. 변경 후 효과는 다시 측정해 확인하세요.</p>';
+  cards.crm.hidden=true;customers.append(profile,interests,insights,cards.crm);
+  let lastStay=null,lastObservedAt='',latestReport=null;
+  const exportStatus=document.createElement('span');exportStatus.className='service-export-status';exportStatus.setAttribute('role','status');heading.querySelector('.service-actions').append(exportStatus);
+  exportButton.addEventListener('click',()=>{
+    if(!latestReport?.products.length) return;
+    const exportedAt=new Date().toISOString(),csv=BoothReport.toCsv(latestReport,exportedAt);
+    const url=URL.createObjectURL(new Blob([csv],{type:'text/csv;charset=utf-8;'}));
+    const link=document.createElement('a');link.href=url;link.download='booth-analysis-'+exportedAt.replace(/[:.]/g,'-')+'.csv';document.body.append(link);link.click();link.remove();
+    setTimeout(()=>URL.revokeObjectURL(url),60000);
+    exportStatus.textContent='화면의 최신 관측값으로 CSV를 생성했습니다.';
+  });
   const renderCustomer=detail=>{
     const person=[...detail.people].sort((a,b)=>Number(b.stay)-Number(a.stay))[0];
     const status=$('#customerStatus');status.textContent=detail.running?(person?'관찰 중':'얼굴 대기'):'카메라 꺼짐';status.classList.toggle('is-live',detail.running&&!!person);
     if(person) $('#customerStay').textContent=person.stay+'초';
+    if(person) lastStay=person.stay;
     $('#customerCurrent').textContent=detail.running?(person?person.current:'얼굴 대기'):'관찰 종료';
     const products=[...detail.products].sort((a,b)=>b.seconds-a.seconds),total=products.reduce((sum,p)=>sum+p.seconds,0);
     $('#customerDwell').textContent=total.toFixed(1)+'초';
@@ -50,8 +65,13 @@ document.addEventListener('DOMContentLoaded', () => {
       const track=document.createElement('div');track.className='service-product-track';const fill=document.createElement('div');fill.style.width=share+'%';fill.style.background=p.color;track.append(fill);row.append(heading,track);return row;
     }));
     $('#customerSummary').textContent=total?`가장 오래 본 제품은 ${products[0].name} · ${products[0].seconds.toFixed(1)}초입니다.`:'제품을 바라보면 관찰 기록이 여기에 쌓입니다.';
+    latestReport=BoothReport.buildReport({products,stay:lastStay,observedAt:lastObservedAt});
+    exportButton.disabled=!latestReport.products.length;
+    exportButton.title=exportButton.disabled?'응시 기록이 생기면 다운로드할 수 있습니다.':'관측 수치·자연어 요약·개선 제안을 CSV로 저장합니다.';
+    $('#insightSummary').replaceChildren(...(latestReport.summary.length?latestReport.summary:['응시 기록이 쌓이면 관측 요약을 표시합니다.']).map(text=>{const p=document.createElement('p');p.textContent=text;return p;}));
+    $('#insightRecommendations').replaceChildren(...latestReport.recommendations.map(r=>{const li=document.createElement('li');const text=document.createElement('p'),basis=document.createElement('small');text.textContent=r.text;basis.textContent='근거: '+r.basis;li.append(text,basis);return li;}));
   };
-  document.addEventListener('booth-observation',event=>renderCustomer(event.detail));
+  document.addEventListener('booth-observation',event=>{lastObservedAt=new Date().toISOString();renderCustomer(event.detail);});
   const settings=document.createElement('section');settings.id='service-settings';settings.className='service-page service-settings';settings.hidden=true;
   const group=(title,nodes,open=false)=>{const d=document.createElement('details');d.className='service-group';d.open=open;const summary=document.createElement('summary');summary.textContent=title;d.append(summary,...nodes);return d;};
   const calibrationRow=$('#quadCalBtn').closest('.row');
@@ -122,6 +142,7 @@ document.addEventListener('DOMContentLoaded', () => {
   const showPage=page=>{
     [info,live,customers,settings].forEach(p=>p.hidden=p.id!=='service-'+page);
     const isInfo=page==='info';camera.hidden=isInfo;heading.hidden=isInfo;main.classList.toggle('is-info',isInfo);
+    exportButton.hidden=page==='settings';exportStatus.hidden=page==='settings';
     nav.querySelectorAll('button').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.page===page)));
     if(!isInfo){$('#service-title').textContent=titles[page][0];$('#service-description').textContent=titles[page][1];}
   };
