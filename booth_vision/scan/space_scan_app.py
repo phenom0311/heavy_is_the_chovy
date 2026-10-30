@@ -14,6 +14,8 @@ import plotly.graph_objects as go
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from matplotlib import font_manager
+from PIL import Image, ImageDraw, ImageFont
 plt.rcParams["font.family"] = ["Malgun Gothic", "AppleGothic", "NanumGothic", "DejaVu Sans"]
 plt.rcParams["axes.unicode_minus"] = False
 
@@ -28,7 +30,7 @@ MOGE_ID = os.environ.get("MOGE_ID", "Ruicheng/moge-2-vitb-normal" if DEVICE == "
 SAM_ID = os.environ.get("SAM_ID", "facebook/sam2.1-hiera-small")
 COLORS = [(88, 166, 255), (63, 185, 80), (247, 120, 186), (210, 153, 34), (163, 113, 247), (57, 197, 207), (255, 123, 114), (227, 179, 65)]
 
-_moge = _sam = _amg = None
+_moge = _sam = _amg = _font = None
 
 
 def moge():
@@ -78,7 +80,10 @@ def analyze(img, st):
     valid = out["mask"].cpu().numpy().astype(bool) if "mask" in out else np.isfinite(pts).all(-1)
     st["pts"], st["valid"] = pts, valid & np.isfinite(pts).all(-1)
     st["normal"] = out["normal"].float().cpu().numpy() if "normal" in out else None
-    st["up"], _ = fit_floor_plane(pts[st["valid"]])
+    try:
+        st["up"], _ = fit_floor_plane(pts[st["valid"]])
+    except RuntimeError as e:                                     # 바닥이 안 보이는 사진: 원인을 화면에 표시
+        raise gr.Error(str(e))
     sam().set_image(img)
     msg = f"3D 복원 완료 · 장치 {DEVICE} · 모델 {MOGE_ID}\n다음: '정면 카메라 위치' 모드로 사진 속 정면 카메라를 클릭하세요."
     return st, render_overlay(st), msg, plot3d(st), plan(st), table(st)
@@ -109,6 +114,7 @@ def rebuild_frame(st):
     st["frame"] = BoothFrame(np.median(win, 0), st["up"], yaw_adjust_deg=st["yaw_adj"])
     for o in st["objects"]:
         o.update(summarize_object(st["frame"].to_v(st["pts"][o["mask"] & st["valid"]])) or {})
+        o.update(o.get("edits", {}))                          # 표에서 손으로 고친 값은 유지
 
 
 def preview_mask(st):
@@ -179,29 +185,37 @@ def auto_propose(st, max_n):
 
 # ------------------------------------------------------------------ 4. 표에서 3D 수정
 def apply_table(df, yaw_adj, st):
-    st["yaw_adj"] = float(yaw_adj)
-    if st["origin_px"] is not None:
-        rebuild_frame(st)
     rows = df.values.tolist() if hasattr(df, "values") else df
+    before = table(st)
     keep = []
-    for o, r in zip(st["objects"], rows):
-        name = str(r[0]).strip()
+    for o, r, b in zip(st["objects"], rows, before):
+        name = "" if r[0] is None else str(r[0]).strip()
         if not name or name == "nan":
             continue                                          # 이름을 비우면 삭제
         o["name"] = name
-        for k, v in zip(["x", "y", "d", "w", "h"], r[1:6]):
+        for k, v, old in zip(["x", "y", "d", "w", "h"], r[1:6], b[1:6]):
             try:
-                o[k] = float(v)                               # 손으로 고친 3D 값 반영
+                v = float(v)
             except (TypeError, ValueError):
-                pass
+                continue
+            if np.isfinite(v) and v != old:                   # 표 값은 반올림본이므로 바뀐 칸만 수정으로 본다
+                o.setdefault("edits", {})[k] = v
+                o[k] = v
         keep.append(o)
     st["objects"] = keep
+    st["yaw_adj"] = float(yaw_adj)
+    if st["origin_px"] is not None:
+        rebuild_frame(st)
     return st, render_overlay(st), "수정 반영", plot3d(st), plan(st), table(st)
 
 
 def export(st):
     if not st["objects"]:
         raise gr.Error("저장할 물체가 없습니다.")
+    names = [o["name"] for o in st["objects"]]
+    dup = sorted({n for n in names if names.count(n) > 1})
+    if dup:                                                   # gaze가 이름을 키로 집계하므로 중복되면 합쳐짐
+        raise gr.Error(f"이름이 겹칩니다: {', '.join(dup)}")
     data = {"units": "cm", "frame": "visitor: X=visitor right, Y=up, D=toward visitor; origin=front camera lens",
             "objects": [{k: (round(v, 1) if isinstance(v, float) else v) for k, v in o.items() if k in
                          ("name", "kind", "x", "y", "d", "w", "h", "depth")} for o in st["objects"]]}
@@ -212,6 +226,14 @@ def export(st):
 
 
 # ------------------------------------------------------------------ 시각화
+def label_font(size=20):
+    global _font
+    if _font is None:
+        path = font_manager.findfont(font_manager.FontProperties(family=plt.rcParams["font.family"]))
+        _font = ImageFont.truetype(path, size)
+    return _font
+
+
 def render_overlay(st, preview=False):
     img = st["img"].copy().astype(np.float32)
     for i, o in enumerate(st["objects"]):
@@ -223,9 +245,13 @@ def render_overlay(st, preview=False):
             img[m] = img[m] * 0.4 + np.array([255, 255, 255], np.float32) * 0.6
     img = img.clip(0, 255).astype(np.uint8)
     import cv2
-    for i, o in enumerate(st["objects"]):
-        ys, xs = np.nonzero(o["mask"])
-        cv2.putText(img, f"{o['name']}", (int(xs.mean()) - 40, int(ys.mean())), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+    if st["objects"]:                                         # cv2.putText는 한글을 못 그림
+        pil = Image.fromarray(img); draw = ImageDraw.Draw(pil); font = label_font()
+        for o in st["objects"]:
+            ys, xs = np.nonzero(o["mask"])
+            draw.text((int(xs.mean()), int(ys.mean())), o["name"], font=font, fill=(255, 255, 255), anchor="mm",
+                      stroke_width=2, stroke_fill=(0, 0, 0))
+        img = np.array(pil)
     for x, y, l in st["prompts"]:
         cv2.circle(img, (int(x), int(y)), 9, (0, 255, 0) if l else (255, 0, 0), -1)
     if st["origin_px"]:
@@ -267,6 +293,7 @@ def plan(st):
         ax.text(o["x"], o["d"] + 12, f"{o['name']}\n(Y {o['y']:.0f})", color="white", ha="center", fontsize=8)
     ax.set_xlim(-250, 250); ax.set_ylim(-120, 300); ax.set_aspect("equal"); ax.grid(color="#21262d")
     ax.set_title("위에서 본 부스 배치도", color="#e6edf3")
+    plt.close(fig)                                            # 클릭마다 새로 그리므로 닫아서 메모리 누적 방지
     return fig
 
 
