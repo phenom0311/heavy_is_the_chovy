@@ -3,7 +3,8 @@
 // - 3D 포스터 구역(테두리·썸네일·라벨·활성 글로우) + 카메라(CAM0/CAM1) + 서는 자리
 // - 다인원 관람객 아바타(바닥 수직선·머리 마커·시선 광선·교점 링) + 3D 히트맵
 import * as THREE from 'three';
-import { surface, floorPlane, avatar, beam } from './exhibit.js';
+import { avatar } from './visitor.js';
+import { surface, floorPlane, beam } from './exhibit.js';
 import { OrbitControls } from '/vendor/OrbitControls.js';
 
 function makeSpriteLabel(text, color = '#e8edf4', bg = 'rgba(8,12,20,0.82)', fontSize = 34) {
@@ -173,6 +174,7 @@ export class BoothViewer3D {
 
   setScene(s) {
     this.sceneData = s;
+    this.standMarker=null;
     this.extraDistance=0;
     this.preset = 'iso';
     this._clear(this.cloudGroup);
@@ -333,6 +335,7 @@ export class BoothViewer3D {
       );
       ring.rotation.x = -Math.PI / 2;
       ring.position.set(s.stand.x, this.floorY + 0.5, s.stand.d);
+      this.standMarker=ring;
       this.camGroup.add(ring);
     }
 
@@ -396,11 +399,17 @@ export class BoothViewer3D {
     const cx = (Math.min(...xs) + Math.max(...xs)) / 2;
     const span = Math.max(235, Math.max(...xs)-Math.min(...xs));
     const distance = Math.max(405, 170+span*1.05/Math.max(.35,this.camera.aspect), (Math.max(...ys)-this.floorY)*2.12)+this.extraDistance;
-    const center = new THREE.Vector3(cx, (Math.max(...ys)+this.floorY)*.5+9, 84);
+    const side=this.review && this.preset==='iso';
+    const center = new THREE.Vector3(cx, (Math.max(...ys)+this.floorY)*.5+9, side?44:84);
     this.controls.target.copy(center);
-    const offset = this.preset === 'top' ? [0,1,.04] : this.preset === 'front' ? [0,.035,1] : [.25,.46,.89];
+    const offset = this.preset === 'top' ? [0,1,.04] : this.preset === 'front' ? [0,.035,1] : side ? [.76,.49,.66] : [.25,.46,.89];
     this.camera.position.copy(center).addScaledVector(new THREE.Vector3(...offset).normalize(),distance);
     this.controls.update();
+  }
+
+  setReview(enabled) {
+    this.review=enabled;
+    if (this.preset==='iso') this.fitView();
   }
 
   setPreset(mode) {
@@ -419,7 +428,7 @@ export class BoothViewer3D {
     this.heatGroup.visible = v;
   }
 
-  updateLive(people = [], heatmap = []) {
+  updateLive(people = [], heatmap = [], jump = false) {
     if (this.preset && this.sceneData) {
       const extra = Math.max(0,...people.map(p=>Math.max(p.pos_cm[2]-205,Math.abs(p.pos_cm[0])-144)));
       if(extra>this.extraDistance+12){
@@ -427,6 +436,7 @@ export class BoothViewer3D {
         this.fitView();
       }
     }
+    if(this.standMarker) this.standMarker.visible=!people.some(p=>p.visible!==false);
     const lookedCounts = new Map();
     for (const p of people) {
       if (p.looking_at) lookedCounts.set(p.looking_at, (lookedCounts.get(p.looking_at) || 0) + 1);
@@ -455,7 +465,11 @@ export class BoothViewer3D {
       let node = this.visitorNodes.get(p.id);
       if (!node) {
         const g = new THREE.Group();
-        const body = avatar();
+        const body = avatar(p.id);
+        const contact = new THREE.Mesh(new THREE.PlaneGeometry(70,54),
+          new THREE.MeshBasicMaterial({map:this.glowTex,transparent:true,opacity:.94,color:0x000407,depthWrite:false}));
+        contact.rotation.x=-Math.PI/2;
+        g.add(contact);
         const footRing = new THREE.Mesh(
           new THREE.RingGeometry(8.4, 9, 64),
           new THREE.MeshBasicMaterial({ color: 0xd0dbe8, side: THREE.DoubleSide, transparent: true, opacity: 0.5 })
@@ -482,7 +496,7 @@ export class BoothViewer3D {
         badge.scale.multiplyScalar(1.28);
         g.add(body,footRing,gazeCone,rayLine,hitRing,badge);
         this.peopleGroup.add(g);
-        node = {group:g, body, footRing, gazeCone, rayLine, hitRing, hitGlow, badge,
+        node = {group:g, body, contact, footRing, gazeCone, rayLine, hitRing, hitGlow, badge,
           start:new THREE.Vector3(...p.pos_cm), end:new THREE.Vector3(), to:new THREE.Vector3(),
           target:new THREE.Vector3(), initial:true, id:p.id};
         const track = new THREE.BufferGeometry();
@@ -499,6 +513,12 @@ export class BoothViewer3D {
       const zone = this.zoneMeshes.get(p.looking_at);
       const col = zone?.color || new THREE.Color('#a3b6c0');
       node.to.set(...p.pos_cm);
+      if (jump) {
+        node.history.length=0;
+        node.sample=0;
+        node.snap=node.initial=true;
+        node.start.copy(node.to);
+      }
       const now=performance.now();
       if(p.visible!==false && (!node.sample || now-node.sample>80)){
         node.sample=now;
@@ -518,7 +538,8 @@ export class BoothViewer3D {
       else node.target.copy(node.to).addScaledVector(new THREE.Vector3(...(p.ray || [0,0,-1])),130);
       if (node.initial) node.end.copy(node.target);
       node.initial = false;
-      node.body.userData.mat.uniforms.tint.value.copy(col);
+      node.headDir=p.head_dir;
+      node.lit=!!on;
       node.footRing.material.color.copy(col);
       node.rayLine.material.color.copy(col);
       node.gazeCone.material.uniforms.tint.value.copy(col);
@@ -556,7 +577,7 @@ export class BoothViewer3D {
     hm.geometry.setDrawRange(0,hits.length);
   }
 
-  _motion(t,alpha) {
+  _motion(t,alpha,dt) {
     for(const z of this.zoneMeshes.values()) {
       z.intensity += (z.target-z.intensity)*alpha;
       const v=z.intensity;
@@ -569,19 +590,18 @@ export class BoothViewer3D {
     }
     for(const n of this.visitorNodes.values()) {
       const a=n.start.lerp(n.to,alpha), b=n.end.lerp(n.target,alpha);
-      n.body.position.copy(a);
       const dir = new THREE.Vector3().subVectors(b,a);
       const len = dir.length();
-      n.body.rotation.y=Math.atan2(-dir.x,-dir.z);
-      const height=Math.max(40,a.y-this.floorY);
-      n.body.scale.y=height/110;
-      n.body.scale.x=n.body.scale.z=THREE.MathUtils.clamp(height/140,.78,1.13);
+      n.body.userData.pose(a,this.floorY,dir,n.headDir,n.footRing.material.color,n.lit,t,dt,
+        this.reduced.matches || n.snap);
+      n.snap=false;
+      n.contact.position.set(a.x,this.floorY+.4,a.z);
+      n.contact.scale.setScalar(Math.max(.4,(a.y-this.floorY)/159));
       n.badge.material.opacity=n.id===this.selectedId ? 1 : .82;
       n.footRing.material.opacity=n.id===this.selectedId ? .8 : .3;
-      n.body.userData.mat.uniforms.t.value=t;
       n.footRing.position.set(a.x,this.floorY+.65,a.z);
-      n.footRing.scale.setScalar(2.1+.06*Math.sin(3*t));
-      n.badge.position.set(a.x,a.y+23,a.z);
+      n.footRing.scale.setScalar(Math.max(1.45,(a.y-this.floorY)/65)+.044*Math.sin(3*t));
+      n.badge.position.set(a.x,a.y+Math.max(20,(a.y-this.floorY)*.17),a.z);
       const line=n.rayLine.geometry.attributes.position;
       line.setXYZ(0,a.x,a.y,a.z); line.setXYZ(1,b.x,b.y,b.z);
       line.needsUpdate=true;
@@ -602,7 +622,7 @@ export class BoothViewer3D {
     const t=performance.now()*.001;
     const dt=Math.min(.1,t-(this.lastTime || t-.016));
     this.lastTime=t;
-    this._motion(this.reduced.matches ? 0 : t, this.reduced.matches ? 1 : 1-Math.exp(-dt*17));
+    this._motion(this.reduced.matches ? 0 : t, this.reduced.matches ? 1 : 1-Math.exp(-dt*17),dt);
     if (this.autoRotate) {
       this.controls.autoRotate = true;
       this.controls.autoRotateSpeed = 1.1;
