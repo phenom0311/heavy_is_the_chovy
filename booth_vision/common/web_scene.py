@@ -21,7 +21,39 @@ def _img_data_url(path, max_side=420):
     return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
 
 
-def build(scene_dir, layout_objects, out_json, n_pts=55000, title=None, cams=None, stand=None):
+def depth_mesh(st, booth=True, max_side=192):
+    """기준 사진의 깊이 격자를 삼각형으로 연결한다. 전경 경계와 결측치는 건너뛴다."""
+    height, width = st["pts"].shape[:2]
+    step = max(1, int(np.ceil(max(height, width) / max_side)))
+    rows = np.arange(0, height, step)
+    cols = np.arange(0, width, step)
+    y, x = np.meshgrid(rows, cols, indexing="ij")
+    points = st["pts"][y, x].reshape(-1, 3)
+    valid = st["valid"][y, x].ravel() & np.isfinite(points).all(1) & (points[:, 2] > 0)
+    ids = np.arange(x.size).reshape(x.shape)
+    a, b = ids[:-1, :-1].ravel(), ids[:-1, 1:].ravel()
+    c, d = ids[1:, :-1].ravel(), ids[1:, 1:].ravel()
+    triangles = np.vstack([np.stack([a, c, b], 1), np.stack([b, c, d], 1)])
+    triangles = triangles[valid[triangles].all(1)]
+    depth = points[triangles, 2]
+    triangles = triangles[np.ptp(depth, axis=1) <= .035 * depth.min(axis=1) + .015]
+    if not len(triangles):
+        return None
+    used, remap = np.unique(triangles.flatten(), return_inverse=True)
+    xyz = points[used]
+    xyz = st["frame"].to_v(xyz) if booth else xyz * [100, -100, -100]
+    uv = np.stack([(x.ravel()[used] + .5)/width, 1 - (y.ravel()[used] + .5)/height], 1)
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.fromarray(st["img"]).save(buf, "JPEG", quality=92)
+
+    def encode(values, dtype):
+        return base64.b64encode(np.asarray(values, dtype=dtype).tobytes()).decode()
+    return {"xyz": encode(xyz, "<f4"), "uv": encode(uv, "<f4"), "faces": encode(remap, "<u2"),
+            "texture": "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()}
+
+
+def build(scene_dir, layout_objects, out_json, n_pts=55000, title=None, cams=None, stand=None, mesh=None):
     """layout_objects: [{name,x,y,d,w,h}] (배치 저장과 같은 값)"""
     sd = Path(scene_dir)
     zinfo = {z["name"]: z for z in json.loads((sd / "zones.json").read_text(encoding="utf-8"))["zones"]}
@@ -43,6 +75,8 @@ def build(scene_dir, layout_objects, out_json, n_pts=55000, title=None, cams=Non
                "c": ["#%02x%02x%02x" % tuple(int(v) for v in c) for c in C]}
     out = Path(out_json); out.parent.mkdir(parents=True, exist_ok=True)
     payload = {"title": title or "공간 스캔 결과", "units": "cm", "zones": zones, "points": pts}
+    if mesh:
+        payload["mesh"] = mesh
     if cams:
         payload["cams"] = cams
     if stand is not None:

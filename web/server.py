@@ -27,7 +27,7 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile, WebSocket, W
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
-from PIL import Image
+from PIL import Image, ImageOps
 import uvicorn
 
 WEB = Path(__file__).resolve().parent
@@ -40,6 +40,8 @@ SAMPLES.mkdir(exist_ok=True)
 for p in (ROOT / "booth_vision" / "scan", ROOT / "booth_vision" / "common", ROOT / "booth_vision" / "gaze"):
     if str(p) not in sys.path:
         sys.path.insert(0, str(p))
+
+import web_scene
 
 _A = None
 _GAZE = None
@@ -220,6 +222,7 @@ async def scan_photo(files: list[UploadFile] = File(...)):
 
     is_video = any(fn.lower().endswith((".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v")) for fn, _ in raw_items)
     used_mode = "MoGe-2"
+    notice = ""
     try:
         if len(raw_items) >= 2 or is_video:
             with tempfile.TemporaryDirectory(prefix="eyeview_scan_") as tmp:
@@ -232,16 +235,17 @@ async def scan_photo(files: list[UploadFile] = File(...)):
                 try:
                     st, *_ = await run_in_threadpool(A().analyze_multi, paths, 1, A().new_state())
                     used_mode = "VGGT 다중시점"
-                except Exception:
+                except Exception as exc:
+                    notice = f"다중시점 실패({type(exc).__name__}) · 기준 사진 한 장으로 복원 · "
                     if is_video:
                         frames = A().video_frames(paths[0], n=1)
                         img0 = np.array(Image.open(frames[0]).convert("RGB"))
                     else:
-                        img0 = np.array(Image.open(io.BytesIO(raw_items[0][1])).convert("RGB"))
-                    st, *_ = await run_in_threadpool(A().analyze, img0, A().new_state())
+                        img0 = np.array(ImageOps.exif_transpose(Image.open(io.BytesIO(raw_items[0][1]))).convert("RGB"))
+                    st, *_ = await run_in_threadpool(A().analyze, img0, A().new_state(), True)
         else:
-            img0 = np.array(Image.open(io.BytesIO(raw_items[0][1])).convert("RGB"))
-            st, *_ = await run_in_threadpool(A().analyze, img0, A().new_state())
+            img0 = np.array(ImageOps.exif_transpose(Image.open(io.BytesIO(raw_items[0][1]))).convert("RGB"))
+            st, *_ = await run_in_threadpool(A().analyze, img0, A().new_state(), True)
     except Exception as e:
         err(e)
 
@@ -249,10 +253,10 @@ async def scan_photo(files: list[UploadFile] = File(...)):
     st["extra_cams"] = []
     S["st"] = st
     return view(st, {
-        "cloud": cloud(st),
+        "cloud": {**(cloud(st) or {}), "mesh": web_scene.depth_mesh(st, booth=False)},
         "mode": used_mode,
         "device": A().DEVICE,
-        "msg": f"{used_mode} 3D 복원 완료 · {time.time() - t0:.1f}초 · 다음: 정면 카메라 위치를 클릭하세요",
+        "msg": f"{notice}{used_mode} 3D 복원 완료 · {time.time() - t0:.1f}초 · 다음: 정면 카메라 위치를 클릭하세요",
     })
 
 
@@ -388,8 +392,41 @@ def scan_point(p: dict):
     return view(st)
 
 
+def framed_posters(st: dict) -> list[dict]:
+    """외곽선이 뚜렷한 포스터 열을 먼저 찾아 내부의 그림과 글자를 따로 세지 않는다."""
+    gray = cv2.cvtColor(st["img"], cv2.COLOR_RGB2GRAY)
+    h, w = gray.shape
+    edges = cv2.Canny(cv2.GaussianBlur(gray, (5, 5), 0), 35, 100)
+    edges = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+    contours, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+    candidates = []
+    ox, oy = st["origin_px"]
+    for c in sorted(contours, key=cv2.contourArea, reverse=True):
+        area = cv2.contourArea(c)
+        if area < h * w * .018:
+            break
+        quad = cv2.approxPolyDP(c, .02 * cv2.arcLength(c, True), True)
+        if len(quad) != 4 or not cv2.isContourConvex(quad):
+            continue
+        x, y, bw, bh = cv2.boundingRect(quad)
+        if area > h*w*.38 or area < .76*bw*bh or not .35 < bw/bh < 2:
+            continue
+        mask = cv2.fillConvexPoly(np.zeros_like(gray), quad, 1).astype(bool)
+        if mask[oy, ox] or (mask & st["valid"]).sum() < .65*mask.sum():
+            continue
+        if any((mask & m["segmentation"]).sum() > .35*mask.sum() for m in candidates):
+            continue
+        candidates.append(dict(segmentation=mask, bbox=(x,y,bw,bh), predicted_iou=1.01))
+        if len(candidates) == 20:
+            break
+    # 높이와 상단이 비슷한 두 개 이상의 사각형이 있는 경우만 자동 선택한다.
+    return [m for m in candidates if any(
+        other is not m and abs(other["bbox"][1]-m["bbox"][1]) < .22*m["bbox"][3]
+        and .78 < other["bbox"][3]/m["bbox"][3] < 1.28 for other in candidates)]
+
+
 @app.post("/api/scan/auto_posters")
-async def scan_auto_posters():
+async def scan_auto_posters(fast: bool = True):
     """SAM 2.1 + 3D 벽면 법선 분석으로 부스 벽면의 포스터들을 자동 탐지."""
     st = S["st"]
     if st is None or st["frame"] is None:
@@ -406,7 +443,9 @@ async def scan_auto_posters():
         ok = st["valid"] & np.isfinite(V).all(-1)
         H, W = ok.shape
         ox, oy = st["origin_px"]
-        ms = A().amg().generate(st["img"])
+        ms = framed_posters(st) if fast else []
+        if not ms:
+            ms = A().amg().generate(st["img"])
         cands = []
         for m in sorted(ms, key=lambda r: -r["predicted_iou"]):
             mask = m["segmentation"].astype(bool)
@@ -479,7 +518,7 @@ def scan_scale(p: dict):
         v = A()._v_at(st, ec["px"])
         if v is not None:
             ec["cm"] = [round(float(t), 1) for t in v]
-    return view(st, {"cloud": cloud(st), "msg": f"실제 크기 보정 ×{k:.2f} 적용 완료"})
+    return view(st, {"cloud": {**(cloud(st) or {}), "mesh": web_scene.depth_mesh(st, booth=False)}, "msg": f"실제 크기 보정 ×{k:.2f} 적용 완료"})
 
 
 @app.post("/api/scan/quick_preset")
@@ -539,13 +578,14 @@ def scan_save(p: dict):
     title = (p.get("title") or "컴에듀니온 부스").strip()
     slug = re.sub(r"[^0-9A-Za-z가-힣_-]+", "_", title)[:40] or "scene"
 
+    if slug in {"gallery", "board2z", "board4z", "index"}:
+        slug = f"scan_{slug}"
     cams_cfg = [{"name": "CAM0", "x": 0.0, "y": 0.0, "d": 0.0, "yaw": 0.0, "pitch": 0.0}]
     for i, ec in enumerate(st.get("extra_cams", [])):
         if ec.get("cm"):
             cx, cy, cd = ec["cm"]
             cams_cfg.append({"name": f"CAM{i + 1}", "x": cx, "y": cy, "d": cd})
 
-    import web_scene
     A().SCENE_DIR = ROOT / "booth_vision" / "runtime" / "scene"
     A().export_scene(st)
 
@@ -556,7 +596,7 @@ def scan_save(p: dict):
     )
 
     stand = dict(zip("xyd", st["stand_cm"])) if st.get("stand_cm") else None
-    out = web_scene.build(A().SCENE_DIR, objs, SCENES / f"{slug}.json", n_pts=55000, title=title, cams=cams_cfg, stand=stand)
+    out = web_scene.build(A().SCENE_DIR, objs, SCENES / f"{slug}.json", n_pts=55000, title=title, cams=cams_cfg, stand=stand, mesh=web_scene.depth_mesh(st))
     return {"file": out.name, "msg": f"저장 완료: {title} · 포스터 {len(objs)}개 · 카메라 {len(cams_cfg)}대"}
 
 
@@ -564,7 +604,8 @@ def scan_save(p: dict):
 @app.get("/api/scenes")
 async def scenes():
     idx = SCENES / "index.json"
-    return JSONResponse(json.loads(idx.read_text(encoding="utf-8")) if idx.exists() else [])
+    entries = json.loads(idx.read_text(encoding="utf-8")) if idx.exists() else []
+    return JSONResponse([{"file": "gallery.json", "title": "아이뷰 갤러리"}, *entries])
 
 
 @app.get("/api/system")
@@ -596,7 +637,7 @@ async def gaze_set_scene(p: dict):
     file = p.get("file")
     tol = float(p.get("tol", 12.0))
     if file:
-        sp = SCENES / file
+        sp = SCENES / Path(file).name
         if not sp.exists():
             raise HTTPException(404, "장면 파일을 찾을 수 없습니다.")
         sc = json.loads(sp.read_text(encoding="utf-8"))
@@ -613,12 +654,19 @@ async def gaze_start(p: dict):
     flips = [(bool(f.get("x", False)), bool(f.get("y", False))) for f in (p.get("flips") or [{}] * len(cam_ids))]
     blur = bool(p.get("privacy_blur", False))
     tol = float(p.get("tol", 12.0))
+    if G().running:
+        await run_in_threadpool(G().stop_cameras)
     if p.get("scene"):
-        sp = SCENES / p["scene"]
+        sp = SCENES / Path(p["scene"]).name
         if sp.exists():
             sc = json.loads(sp.read_text(encoding="utf-8"))
             G().configure_scene(sc.get("zones", []), sc.get("cams"), tol_deg=tol)
+    if p.get("pitch") is not None:
+        G().set_tilt(float(np.clip(p["pitch"], -45, 45)))
+    G().tracker.stabilize = p.get("stabilize", True)
     try:
+        det = await run_in_threadpool(G().detector)
+        det.precise = bool(p.get("precise", det.use_cuda))
         await run_in_threadpool(G().start_cameras, cam_ids, hfovs, flips, blur)
     except Exception as e:
         err(e)
@@ -633,13 +681,17 @@ async def gaze_stop():
 
 @app.post("/api/gaze/reset")
 async def gaze_reset():
+    G().start_calibration("reset")
     G().tracker.reset_stats()
+    G().latest_state = {"people": [], "totals": {}, "active_count": 0, "fps": 0.0}
     return {"ok": True}
 
 
 @app.post("/api/gaze/config")
 async def gaze_config(p: dict):
     g = G()
+    if "pitch" in p:
+        g.set_tilt(float(np.clip(p["pitch"], -45, 45)))
     if "tol" in p:
         g.tracker.tol_deg = float(p["tol"])
     if "alert_sec" in p:
@@ -661,7 +713,12 @@ async def gaze_calibrate(p: dict):
     kind = p.get("kind", "lens")
     target = p.get("target")
     duration = float(p.get("duration", 2.0))
-    G().start_calibration(kind, target_zone=target, duration=duration)
+    if kind not in {"reset", "dist", "lens", "zone"}:
+        raise HTTPException(400, "알 수 없는 보정 방식입니다.")
+    try:
+        G().start_calibration(kind, target, duration, p.get("person"))
+    except ValueError as e:
+        err(e)
     return {"ok": True, "kind": kind, "target": target}
 
 
@@ -671,7 +728,10 @@ async def gaze_verify(p: dict):
     duration = float(p.get("duration", 3.0))
     if not target:
         raise HTTPException(400, "검증할 포스터 이름을 선택하세요.")
-    G().start_verify(target, duration=duration)
+    try:
+        G().start_verify(target, duration, p.get("person"))
+    except ValueError as e:
+        err(e)
     return {"ok": True, "target": target}
 
 
@@ -692,9 +752,12 @@ async def gaze_analyze_video(
     file: UploadFile | None = File(None),
 ):
     """녹화 영상을 GPU 다인원 L2CS-Net 엔진으로 분석 (정답 시퀀스 없이 실제 3D 시선 판정)."""
-    g = G()
+    # 영상 재생이 라이브 관람객의 보정이나 집계에 영향을 주지 않도록 분리한다.
+    from engine import GazeService
+    g = GazeService()
+    g._detector = await run_in_threadpool(G().detector)
     if scene_file:
-        sp = SCENES / scene_file
+        sp = SCENES / Path(scene_file).name
         if sp.exists():
             sc = json.loads(sp.read_text(encoding="utf-8"))
             g.configure_scene(sc.get("zones", []), sc.get("cams"), tol_deg=tol)
@@ -704,12 +767,12 @@ async def gaze_analyze_video(
     if file is not None:
         raw = await file.read()
         with tempfile.TemporaryDirectory(prefix="eyeview_vid_") as tmp:
-            vp = Path(tmp) / (file.filename or "upload.mp4")
+            vp = Path(tmp) / ("upload" + Path(file.filename or "upload.mp4").suffix)
             vp.write_bytes(raw)
             res = await run_in_threadpool(g.analyze_video_file, vp, 8.0)
             return res
     elif sample_key:
-        vp = SAMPLES / sample_key
+        vp = SAMPLES / Path(sample_key).name
         if not vp.exists():
             raise HTTPException(404, f"샘플 영상을 찾을 수 없습니다: {sample_key}")
         res = await run_in_threadpool(g.analyze_video_file, vp, 8.0)
@@ -722,10 +785,11 @@ async def gaze_analyze_video(
 async def ws_gaze(ws: WebSocket):
     await ws.accept()
     g = G()
+    last_time = None
     try:
         while True:
             try:
-                msg = await asyncio.wait_for(ws.receive_text(), timeout=0.04)
+                msg = await asyncio.wait_for(ws.receive_text(), timeout=0.025)
                 data = json.loads(msg)
                 if data.get("type") == "frame" and data.get("image"):
                     b64 = data["image"].split(",")[-1]
@@ -744,10 +808,13 @@ async def ws_gaze(ws: WebSocket):
             if g.running:
                 with g._lock:
                     payload = dict(g.latest_state)
+                if payload.get("t") == last_time:
+                    continue
+                last_time = payload.get("t")
                 if g.latest_preview_jpg:
                     payload["preview"] = "data:image/jpeg;base64," + base64.b64encode(g.latest_preview_jpg).decode()
                 await ws.send_text(json.dumps(payload, ensure_ascii=False))
-                await asyncio.sleep(0.03)
+                await asyncio.sleep(0)
             else:
                 await asyncio.sleep(0.12)
     except WebSocketDisconnect:
@@ -756,7 +823,8 @@ async def ws_gaze(ws: WebSocket):
         pass
 
 
-app.mount("/mp", StaticFiles(directory=str(ROOT / "web_demo" / "mediapipe")), name="mp")
+if (ROOT / "web_demo" / "mediapipe").is_dir():
+    app.mount("/mp", StaticFiles(directory=str(ROOT / "web_demo" / "mediapipe")), name="mp")
 
 
 @app.get("/face_landmarker.task")

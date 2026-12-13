@@ -28,7 +28,9 @@ LAYOUT_PATH = Path(__file__).resolve().parents[1] / "booth_layout.json"   # cont
 
 DEVICE = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
 # 속도는 사진 크기가 좌우함. vits나 낮은 MOGE_RES는 더 빠르지 않으면서 물체 크기가 달라지므로 기본으로 쓰지 않는다
-MOGE_ID = os.environ.get("MOGE_ID", "Ruicheng/moge-2-vitb-normal" if DEVICE == "cpu" else "Ruicheng/moge-2-vitl-normal")
+_hub = Path(os.environ.get("HF_HOME", Path.home() / ".cache" / "huggingface")) / "hub"
+_local_base = (_hub / "models--Ruicheng--moge-2-vitb-normal" / "snapshots").is_dir()
+MOGE_ID = os.environ.get("MOGE_ID", "Ruicheng/moge-2-vitb-normal" if DEVICE == "cpu" or _local_base else "Ruicheng/moge-2-vitl-normal")
 SAM_ID = os.environ.get("SAM_ID", "facebook/sam2.1-hiera-tiny")
 MAX_SIDE = int(os.environ.get("SCAN_MAX_SIDE", "1280"))        # 사진 긴 변 상한(px)
 MOGE_RES = int(os.environ.get("MOGE_RES", "9"))                # MoGe resolution_level (0~9)
@@ -142,7 +144,7 @@ def fit_size(img):
 
 
 @torch.inference_mode()
-def analyze(img, st):
+def analyze(img, st, web=False):
     if img is None:
         raise gr.Error("부스 전체 사진을 먼저 넣어주세요.")
     t0 = time.perf_counter()
@@ -156,6 +158,8 @@ def analyze(img, st):
     st["normal"] = out["normal"].float().cpu().numpy() if "normal" in out else None
     st["up"], how = robust_up(pts[st["valid"]])
     msg = f"3D 복원 완료 · {time.perf_counter() - t0:.1f}초 · {img.shape[1]}x{img.shape[0]} · 장치 {DEVICE} · 모델 {MOGE_ID} · 위쪽: {how}\n다음: '정면 카메라 위치' 모드로 사진 속 정면 카메라를 클릭하세요."
+    if web:
+        return st, msg
     return st, render_overlay(st), msg, plot3d(st), plan(st), table(st)
 
 
