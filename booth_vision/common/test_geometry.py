@@ -32,6 +32,9 @@ up_true /= np.linalg.norm(up_true)
 print("바닥 법선 오차(도):", np.degrees(np.arccos(np.clip(up @ up_true, -1, 1))).round(2))
 
 frame = BoothFrame(world_to_cam(front), up)
+with np.errstate(invalid="raise"):
+    mixed = frame.to_v([world_to_cam(front), [0, 0, np.inf], [np.nan, 0, 1]])
+assert np.allclose(mixed[0], 0) and np.isnan(mixed[1:]).all()
 a = summarize_object(frame.to_v(world_to_cam(blob(prodA))))
 b = summarize_object(frame.to_v(world_to_cam(blob(prodB))))
 print("제품A (기대 X=+80, Y=+20, D=0):", {k: round(a[k]) for k in "xyd"})

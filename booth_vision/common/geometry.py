@@ -77,6 +77,8 @@ class BoothFrame:
 
     def to_v(self, p_m: np.ndarray) -> np.ndarray:
         d = np.asarray(p_m, float) - self.O
+        # MoGe가 깊이 결측을 inf로 표시한다. 회전 중 inf * 0이 발생하기 전에 결측으로 통일한다.
+        d[np.isinf(d)] = np.nan
         return np.stack([d @ self.right, d @ self.up, d @ self.f], -1) * 100.0
 
 
