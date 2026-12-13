@@ -46,6 +46,32 @@ class TrackingTests(unittest.TestCase):
         self.assertEqual(service._detector.detect.call_count, 1)
         self.assertFalse(service.process_frames([image, image], now=2.)["offline_cams"])
 
+    def test_head_is_independent_of_gaze(self):
+        tracker = MultiPersonTracker([ZONE])
+        item = observation(0)
+        direction = [.5, 0., -.866]
+        item["members"] = [dict(cam=1, score=.95), dict(cam=0, score=.99, head_dir=direction)]
+        for i in range(12):
+            result = tracker.step([item], [Cam("CAM0"), Cam("CAM1")], i/30)
+        person = result["people"][0]
+        self.assertEqual(person["head_dir"], direction)
+        self.assertEqual(person["looking_at"], "A")
+        self.assertEqual(person["ray"], [0., 0., -1.])
+
+    def test_video_heat_not_duplicated_by_rounding(self):
+        service = GazeService()
+        cap = Mock()
+        cap.get.side_effect = [30., 4.]
+        cap.read.side_effect = [(True, np.zeros((4, 4, 3)))]*4 + [(False, None)]
+        heat = [dict(p=[0, 0, 0], z="A", t=.07)]
+        service.process_frames = Mock(side_effect=[
+            dict(people=[], totals={}, active_count=0, heatmap=heat if i>=2 else []) for i in range(4)
+        ])
+        with patch("engine.cv2.VideoCapture", return_value=cap):
+            result = service.analyze_video_file("sample.mp4", sample_fps=30)
+        self.assertEqual([h for f in result["frames"] for h in f["heat"]], heat)
+        cap.release.assert_called_once()
+
     def test_crossing(self):
         tracker = MultiPersonTracker([ZONE])
         for i in range(55):

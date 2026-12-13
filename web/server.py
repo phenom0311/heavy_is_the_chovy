@@ -756,10 +756,16 @@ async def gaze_preview():
     return Response(content=jpg, media_type="image/jpeg")
 
 
+# 반복 시연용으로 로컬 샘플 두 편의 분석 수치만 메모리에 보관한다.
+_sample_results: dict[tuple, dict] = {}
+_sample_lock = asyncio.Lock()
+
+
 @app.post("/api/gaze/analyze_video")
 async def gaze_analyze_video(
     scene_file: str = Form(""),
     sample_key: str = Form(""),
+    full_rate: bool = Form(False),
     tol: float = Form(12.0),
     flip_x: bool = Form(False),
     file: UploadFile | None = File(None),
@@ -768,16 +774,18 @@ async def gaze_analyze_video(
     # 영상 재생이 라이브 관람객의 보정이나 집계에 영향을 주지 않도록 분리한다.
     from engine import GazeService
     g = GazeService()
-    g._detector = await run_in_threadpool(G().detector)
+    scene_stamp = None
     if scene_file:
         sp = SCENES / Path(scene_file).name
         if sp.exists():
             sc = json.loads(sp.read_text(encoding="utf-8"))
+            scene_stamp = (sp.name, sp.stat().st_mtime_ns)
             g.configure_scene(sc.get("zones", []), sc.get("cams"), tol_deg=tol)
     g.flips = [(flip_x, False)]
     g.calibs.clear()
 
     if file is not None:
+        g._detector = await run_in_threadpool(G().detector)
         raw = await file.read()
         with tempfile.TemporaryDirectory(prefix="eyeview_vid_") as tmp:
             vp = Path(tmp) / ("upload" + Path(file.filename or "upload.mp4").suffix)
@@ -788,8 +796,15 @@ async def gaze_analyze_video(
         vp = SAMPLES / Path(sample_key).name
         if not vp.exists():
             raise HTTPException(404, f"샘플 영상을 찾을 수 없습니다: {sample_key}")
-        res = await run_in_threadpool(g.analyze_video_file, vp, 8.0)
-        return res
+        async with _sample_lock:
+            g._detector = await run_in_threadpool(G().detector)
+            key = (vp.name, vp.stat().st_mtime_ns, scene_stamp, tol, flip_x, full_rate, g._detector.precise)
+            if key not in _sample_results:
+                result = await run_in_threadpool(g.analyze_video_file, vp, 30.0 if full_rate else 8.0)
+                if len(_sample_results) >= 2:
+                    _sample_results.pop(next(iter(_sample_results)))
+                _sample_results[key] = result
+            return _sample_results[key]
     else:
         raise HTTPException(400, "분석할 영상 파일이나 샘플을 선택하세요.")
 

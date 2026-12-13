@@ -291,6 +291,7 @@ class VisitorState:
         self.alerted: set[str] = set()
         self.seq: list[str] = []
         self.best_cam = "CAM0"
+        self.head_dir = None
         self.hit_pt: list[float] | None = None
         self.ang_err: float = 0.0
         self.ang_vel: float = 0.0
@@ -343,6 +344,12 @@ class MultiPersonTracker:
         self.heatmap.clear()
         self.total_visitors = 0
         self.last_t = None
+
+    @staticmethod
+    def _head_direction(person):
+        # 렌더링용 머리 방향. 응시 판정과 개인 보정에는 사용하지 않는다.
+        return next((m.get("head_dir") for m in person["members"]
+                     if m.get("cam") == person["best_cam"]), None)
 
     def step(self, fused: list[dict], cams: list[Cam], now: float, dt: float | None = None) -> dict[str, Any]:
         if dt is None:
@@ -419,6 +426,7 @@ class MultiPersonTracker:
                 v.gaze_state = "FIXATION" if now - v.stable_since >= .08 else "SACCADE"
                 v.last_seen = now
                 v.best_cam = cams[f["best_cam"]].name if cams else "CAM0"
+                v.head_dir = self._head_direction(f)
                 v.conf = max(m.get("score", 0.9) for m in f.get("members", [{}]))
 
         _hungarian_match(high_idx, gate_cm=78.0)
@@ -435,6 +443,7 @@ class MultiPersonTracker:
             v.best_cam = cams[f["best_cam"]].name if cams else "CAM0"
             v.conf = max(m.get("score", 0.9) for m in f.get("members", [{}]))
             v.gaze_state = "SACCADE"
+            v.head_dir = self._head_direction(f)
             self.visitors[vid] = v
             matched_v.add(vid)
 
@@ -505,6 +514,7 @@ class MultiPersonTracker:
                 "yaw": round(float(yaw), 1),
                 "pitch": round(float(pitch), 1),
                 "ray": [round(float(x), 4) for x in v.r],
+                "head_dir": v.head_dir,
                 "hit_cm": v.hit_pt,
                 "ang_err": v.ang_err,
                 "ang_vel": round(float(v.ang_vel), 1),
@@ -774,7 +784,12 @@ class GazeService:
                 yl, pl = gaze_local_angles(d["p0"], d["p1"], fx_flag, fy_flag, head_yaw=hy, head_pitch=hp)
                 Y, P = apply_mapping(cal, yl, pl)
                 Hb, rb = cam.to_booth(hl, Y, P)
+                head_dir = None
+                if hy is not None and hp is not None and abs(hy) <= 82 and abs(hp) <= 65:
+                    _, forward = cam.to_booth(hl, hy, hp)
+                    head_dir = np.round(forward, 4).tolist()
                 o = {
+                    "head_dir": head_dir,
                     "cam": ci,
                     "H": Hb,
                     "r": rb,
@@ -996,6 +1011,7 @@ class GazeService:
         frames_out = []
         idx = 0
         dt_step = step / v_fps
+        last_heat = -1.0
         try:
             while True:
                 ok, fr = cap.read()
@@ -1012,8 +1028,10 @@ class GazeService:
                         "people": st["people"],
                         "totals": st["totals"],
                         "active_count": st["active_count"],
-                        "heat": [h for h in st["heatmap"] if h["t"] > t_sec - dt_step],
+                        "heat": [h for h in st["heatmap"] if h["t"] > last_heat],
                     })
+                    if st["heatmap"]:
+                        last_heat = st["heatmap"][-1]["t"]
                     if progress_cb and total_f > 0:
                         progress_cb(min(1.0, idx / total_f))
                 idx += 1
