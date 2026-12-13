@@ -7,31 +7,29 @@ import { avatar } from './visitor.js';
 import { surface, floorPlane, beam } from './exhibit.js';
 import { OrbitControls } from '/vendor/OrbitControls.js';
 
-function makeSpriteLabel(text, color = '#e8edf4', bg = 'rgba(8,12,20,0.82)', fontSize = 34) {
+function makeSpriteLabel(text, color = '#252520', bg = null, fontSize = 34) {
   const cv = document.createElement('canvas');
   const ctx = cv.getContext('2d');
   ctx.font = `800 ${fontSize}px "Pretendard","Malgun Gothic",sans-serif`;
-  const padX = 22, padY = 14;
+  const padX = 13, padY = 12;
   const w = Math.ceil(ctx.measureText(text).width) + padX * 2;
   const h = fontSize + padY * 2;
   cv.width = Math.max(64, w);
   cv.height = Math.max(32, h);
   ctx.font = `800 ${fontSize}px "Pretendard","Malgun Gothic",sans-serif`;
-  ctx.fillStyle = bg;
-  ctx.strokeStyle = color;
-  ctx.lineWidth = 3;
-  const r = 14;
-  ctx.beginPath();
-  ctx.roundRect(2, 2, cv.width - 4, cv.height - 4, r);
-  ctx.fill();
-  ctx.stroke();
+  if(bg) {
+    ctx.fillStyle = bg;
+    ctx.beginPath();
+    ctx.roundRect(1, 1, cv.width - 2, cv.height - 2, cv.height/2);
+    ctx.fill();
+  }
   ctx.fillStyle = color;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   ctx.fillText(text, cv.width / 2, cv.height / 2 + 1);
   const tex = new THREE.CanvasTexture(cv);
   tex.colorSpace = THREE.SRGBColorSpace;
-  const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false });
+  const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false, depthWrite:false });
   const sp = new THREE.Sprite(mat);
   sp.scale.set(cv.width * 0.14, cv.height * 0.14, 1);
   sp.renderOrder = 20;
@@ -116,7 +114,10 @@ export class BoothViewer3D {
       if(hits.length) this.onPick?.(hits.sort((a,b)=>a.distance-b.distance)[0].id);
     });
     this.controls.enableDamping = true;
-    this.controls.addEventListener('start', () => { this.preset = null; });
+    this.controls.addEventListener('start', () => {
+      this.preset = null;
+      this.setOrbit(false);
+    });
     this.controls.dampingFactor = 0.08;
     this.controls.maxDistance = 1200;
     this.controls.minDistance = 40;
@@ -177,6 +178,7 @@ export class BoothViewer3D {
     this.standMarker=null;
     this.extraDistance=0;
     this.preset = 'iso';
+    this.setOrbit(false);
     this._clear(this.cloudGroup);
     this._clear(this.zoneGroup);
     this._clear(this.camGroup);
@@ -224,6 +226,19 @@ export class BoothViewer3D {
       this.cloudGroup.add(cloudPts);
     }
 
+    // 두 샘플의 평면 보기에서만 뒷벽을 표시한다. 복원 점군과 겹치지 않는다.
+    this.reviewWall=null;
+    const prints=zs.filter(z=>!z.cam && z.img);
+    if(!s.mesh && prints.length && prints.every(z=>!z.yaw && !z.art)){
+      const a=Math.min(...prints.map(z=>z.x-z.w/2));
+      const b=Math.max(...prints.map(z=>z.x+z.w/2));
+      this.reviewWall=new THREE.Group();
+      this.reviewWall.position.set((a+b)/2,0,Math.min(...prints.map(z=>z.d)));
+      this._partition(this.reviewWall,b-a+24,this.floorY,Math.max(...prints.map(z=>z.y+z.h/2))+26);
+      this.reviewWall.visible=false;
+      this.envGroup.add(this.reviewWall);
+    }
+
     // 3. 포스터 3D 구역
     for (const z of zs) {
       if (z.cam || z.name === '카메라') continue;
@@ -257,8 +272,9 @@ export class BoothViewer3D {
         imgMesh = new THREE.Mesh(new THREE.PlaneGeometry(z.w * 0.99, z.h * 0.99), imgMat);
         imgMesh.position.z = 0.4;
         if (z.art) {
+          this._partition(g, z.w+10, this.floorY-z.y, z.h/2+23);
           const backing = new THREE.Mesh(new THREE.BoxGeometry(z.w+1.2,z.h+1.2,3),
-            new THREE.MeshBasicMaterial({color:0x111b1f}));
+            new THREE.MeshBasicMaterial({color:0x48473f}));
           backing.position.z=-1.7;
           g.add(backing);
         }
@@ -280,11 +296,11 @@ export class BoothViewer3D {
       glowFrame.position.z = 1.0;
       g.add(glowFrame);
 
-      const label = makeSpriteLabel(z.name, z.color || '#4c8dff', 'rgba(6,14,16,.9)', 32);
-      label.scale.multiplyScalar(1.25);
+      const label = makeSpriteLabel(z.name);
+      label.scale.multiplyScalar(1.52);
       const pool = new THREE.Mesh(new THREE.PlaneGeometry(z.w*2,Math.max(135,z.h*2)),
         new THREE.MeshBasicMaterial({color,map:this.glowTex,transparent:true,depthWrite:false,
-          opacity:.15,blending:THREE.AdditiveBlending}));
+          opacity:.1}));
       pool.rotation.x=-Math.PI/2;
       pool.position.set(0,this.floorY-z.y+.12,27);
       g.add(pool);
@@ -303,11 +319,18 @@ export class BoothViewer3D {
     for (const c of cams) {
       const cg = new THREE.Group();
       cg.position.set(c.x || 0, c.y || 0, c.d || 0);
-      const dia = new THREE.Mesh(
-        new THREE.OctahedronGeometry(5.5, 0),
-        new THREE.MeshBasicMaterial({ color: 0xffffff })
-      );
-      cg.add(dia);
+      // 렌즈 중심이 CAM0 원점이다.
+      const housing=new THREE.Mesh(new THREE.BoxGeometry(12,7.5,3.4),
+        new THREE.MeshBasicMaterial({color:0x252523}));
+      housing.position.z=-2.2;
+      const rim=new THREE.Mesh(new THREE.RingGeometry(2.1,2.85,32),
+        new THREE.MeshBasicMaterial({color:0xf6f3dc}));
+      const lens=new THREE.Mesh(new THREE.CircleGeometry(2.12,32),
+        new THREE.MeshBasicMaterial({color:0x101217}));
+      const glass=new THREE.Mesh(new THREE.CircleGeometry(.68,16),
+        new THREE.MeshBasicMaterial({color:0xf9f7ed}));
+      glass.position.set(-.73,.81,.03);
+      cg.add(housing,rim,lens,glass);
 
       // 시야각(FOV) 가이드 콘
       const fovPts = new Float32Array([
@@ -318,11 +341,11 @@ export class BoothViewer3D {
       ]);
       const fg = new THREE.BufferGeometry();
       fg.setAttribute('position', new THREE.BufferAttribute(fovPts, 3));
-      cg.add(new THREE.LineSegments(fg, new THREE.LineBasicMaterial({ color: 0x62a4ff, transparent: true, opacity: 0.35 })));
+      cg.add(new THREE.LineSegments(fg, new THREE.LineBasicMaterial({ color: 0x2c3130, transparent: true, opacity: 0.18 })));
 
-      const lbl = makeSpriteLabel(c.name, '#ffffff', 'rgba(18,26,40,0.86)', 26);
-      lbl.position.set(0, -13, 0);
-      lbl.scale.multiplyScalar(0.8);
+      const lbl = makeSpriteLabel(c.name, '#33332e', null, 30);
+      lbl.position.set(0, -10, 0);
+      lbl.scale.multiplyScalar(1.1);
       cg.add(lbl);
       this.camGroup.add(cg);
     }
@@ -386,6 +409,19 @@ export class BoothViewer3D {
     }
   }
 
+  _partition(parent,width,bottom,top) {
+    // 전시 연출용 파티션과 부드러운 접지 그림자. 판정용 평면에는 변화가 없다.
+    const faces=[0xbebdb5,0xd0cec6,0xfffef9,0xa8a69d,0xfaf9f4,0xe1e0d9];
+    const wall=new THREE.Mesh(new THREE.BoxGeometry(width,top-bottom,5),
+      faces.map(color=>new THREE.MeshBasicMaterial({color})));
+    wall.position.set(0,(bottom+top)/2,-6);
+    const shadow=new THREE.Mesh(new THREE.PlaneGeometry(width*2,85),
+      new THREE.MeshBasicMaterial({map:this.glowTex,transparent:true,color:0x352f28,opacity:.28,depthWrite:false}));
+    shadow.rotation.x=-Math.PI/2;
+    shadow.position.set(4,bottom+.15,-2);
+    parent.add(wall,shadow);
+  }
+
   fitView() {
     const zs = (this.sceneData?.zones || []).filter(z => !z.cam && z.name !== '카메라');
     if (!zs.length) {
@@ -403,22 +439,52 @@ export class BoothViewer3D {
     const center = new THREE.Vector3(cx, (Math.max(...ys)+this.floorY)*.5+9, side?44:84);
     this.controls.target.copy(center);
     const offset = this.preset === 'top' ? [0,1,.04] : this.preset === 'front' ? [0,.035,1] : side ? [.76,.49,.66] : [.25,.46,.89];
-    this.camera.position.copy(center).addScaledVector(new THREE.Vector3(...offset).normalize(),distance);
+    this.camera.position.copy(center).addScaledVector(new THREE.Vector3(...offset).normalize(),side && this.camera.aspect>1.15 ? distance*.92 : distance);
     this.controls.update();
   }
 
   setReview(enabled) {
+    this.setOrbit(false);
     this.review=enabled;
+    if(this.reviewWall) this.reviewWall.visible=enabled && !this.showCloud;
     if (this.preset==='iso') this.fitView();
   }
 
   setPreset(mode) {
     this.preset = mode;
+    this.setOrbit(false);
     this.fitView();
+  }
+
+  setOrbit(enabled) {
+    if(enabled && this.preset!=='iso'){
+      this.preset='iso';
+      this.fitView();
+    }
+    this.autoRotate=enabled;
+    if(enabled){
+      this.orbitCenter=this.review ? .73 : 0;
+      this.orbitArc=this.review ? .23 : .51;
+      const start=(this.controls.getAzimuthalAngle()-this.orbitCenter)/this.orbitArc;
+      this.orbitPhase=Math.PI-Math.asin(THREE.MathUtils.clamp(start,-1,1));
+    }
+    this.onViewChange?.(this.preset,enabled);
+  }
+
+  _orbit(dt) {
+    // 벽을 등지거나 포스터 뒤로 넘어가지 않는 왕복 이동.
+    const target=this.controls.target;
+    const eye=this.camera.position;
+    const radius=Math.hypot(eye.x-target.x,eye.z-target.z);
+    this.orbitPhase+=dt*.27;
+    const angle=this.orbitCenter+this.orbitArc*Math.sin(this.orbitPhase);
+    eye.x=target.x+radius*Math.sin(angle);
+    eye.z=target.z+radius*Math.cos(angle);
   }
 
   setCloudVisible(v) {
     this.showCloud = v;
+    if(this.reviewWall) this.reviewWall.visible=this.review && !v;
     this.cloudGroup.visible = v;
     this.cloudGroup.children.forEach(c => { c.visible = v; });
   }
@@ -467,7 +533,7 @@ export class BoothViewer3D {
         const g = new THREE.Group();
         const body = avatar(p.id);
         const contact = new THREE.Mesh(new THREE.PlaneGeometry(70,54),
-          new THREE.MeshBasicMaterial({map:this.glowTex,transparent:true,opacity:.94,color:0x000407,depthWrite:false}));
+          new THREE.MeshBasicMaterial({map:this.glowTex,transparent:true,opacity:.51,color:0x221f18,depthWrite:false}));
         contact.rotation.x=-Math.PI/2;
         g.add(contact);
         const footRing = new THREE.Mesh(
@@ -492,8 +558,8 @@ export class BoothViewer3D {
         hitGlow.scale.set(24, 24, 1);
         hitRing.add(hitGlow);
 
-        const badge = makeSpriteLabel('#' + p.id, '#e7f8f5', 'rgba(4,12,16,.88)', 30);
-        badge.scale.multiplyScalar(1.28);
+        const badge = makeSpriteLabel(String(p.id).padStart(2,'0'), '#fffef9', '#201f1d', 31);
+        badge.scale.multiplyScalar(1.62);
         g.add(body,footRing,gazeCone,rayLine,hitRing,badge);
         this.peopleGroup.add(g);
         node = {group:g, body, contact, footRing, gazeCone, rayLine, hitRing, hitGlow, badge,
@@ -504,7 +570,7 @@ export class BoothViewer3D {
         track.setAttribute('color',new THREE.BufferAttribute(new Float32Array(3*32),3));
         track.setDrawRange(0,0);
         node.history=[];
-        node.trail=new THREE.Line(track,new THREE.LineBasicMaterial({vertexColors:true,transparent:true,opacity:.84,blending:THREE.AdditiveBlending,depthWrite:false}));
+        node.trail=new THREE.Line(track,new THREE.LineBasicMaterial({vertexColors:true,transparent:true,opacity:.56,depthWrite:false}));
         node.trail.frustumCulled=false;
         g.add(node.trail);
         rayLine.frustumCulled = false;
@@ -581,10 +647,10 @@ export class BoothViewer3D {
     for(const z of this.zoneMeshes.values()) {
       z.intensity += (z.target-z.intensity)*alpha;
       const v=z.intensity;
-      if(z.imgMesh) z.imgMesh.material.opacity=(z.z.art ? .76 : .66)+.24*v;
+      if(z.imgMesh) z.imgMesh.material.opacity=.92+.08*v;
       if(this.sceneData?.mesh) z.fillMat.opacity=(this.showCloud ? 0 : .22)+.17*v;
-      z.wash.material.opacity=.08+.36*v;
-      z.pool.material.opacity=.11+.3*v;
+      z.wash.material.opacity=.03+.13*v;
+      z.pool.material.opacity=.02+.12*v;
       z.glowFrame.material.opacity=v*(.58+.2*Math.sin(3*t));
       z.lineMat.opacity=.24+.76*v;
     }
@@ -623,12 +689,7 @@ export class BoothViewer3D {
     const dt=Math.min(.1,t-(this.lastTime || t-.016));
     this.lastTime=t;
     this._motion(this.reduced.matches ? 0 : t, this.reduced.matches ? 1 : 1-Math.exp(-dt*17),dt);
-    if (this.autoRotate) {
-      this.controls.autoRotate = true;
-      this.controls.autoRotateSpeed = 1.1;
-    } else {
-      this.controls.autoRotate = false;
-    }
+    if(this.autoRotate) this._orbit(dt);
     this.controls.update(dt);
     this.renderer.render(this.scene, this.camera);
   }

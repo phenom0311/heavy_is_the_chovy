@@ -50,6 +50,13 @@ export function artwork(z, index) {
   c.font='bold 100px Arial'; c.fillText(z.art, 32, 117);
   c.font='bold 22px monospace'; c.fillText('EYE VIEW    /    0'+(index+1), 38, 861);
   c.fillText('2026',540,861);
+  // 축소 이미지에서 촘촘한 선이 깨지지 않도록 미리 보간해 둔다.
+  const thumb=document.createElement('canvas');
+  thumb.width=50; thumb.height=70;
+  const small=thumb.getContext('2d');
+  small.imageSmoothingQuality='high';
+  small.drawImage(cv,0,0,thumb.width,thumb.height);
+  z.thumbnail=thumb.toDataURL('image/png');
   return cv.toDataURL('image/png');
 }
 
@@ -84,7 +91,7 @@ export function floorPlane(y) {
       float line=1.-min(min(grid.x,grid.y),1.);
       float crossMark=1.-smoothstep(.4,1.5,length(grid));
       float vignette=1.-smoothstep(3.,10.,length(p*vec2(.8,1.)));
-      gl_FragColor=vec4(vec3(.38,.55,.60),vignette*(.036+.20*line+.46*crossMark));
+      gl_FragColor=vec4(vec3(.23,.22,.20),vignette*(.012+.12*line+.24*crossMark));
     }`
   });
   const floor = new T.Mesh(new T.PlaneGeometry(1250,1100),mat);
@@ -97,7 +104,7 @@ export function beam() {
   geo.translate(0,-.5,0);
   const mat = new T.ShaderMaterial({
     uniforms: {t:{value:0}, tint:{value:new T.Color()}, strength:{value:1}},
-    transparent:true, depthWrite:false, side:T.DoubleSide, blending:T.AdditiveBlending,
+    transparent:true, depthWrite:false, side:T.DoubleSide, blending:T.NormalBlending,
     vertexShader:vertex,
     fragmentShader:`
       varying vec2 vUv;
@@ -107,7 +114,7 @@ export function beam() {
         float u=1.-vUv.y;
         float wave=pow(.5+.5*cos(6.283185*(u*2.-t*.86)),14.);
         float shaft=pow(.5+.5*cos(6.283185*vUv.x*12.),16.);
-        float a=(.035+.10*shaft+.062*wave+.18*pow(u,7.))*strength;
+        float a=(.065+.14*shaft+.10*wave+.18*pow(u,7.))*strength;
         gl_FragColor=vec4(sqrt(tint),a);
       }`
   });

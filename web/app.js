@@ -65,7 +65,7 @@ const products = () => (state.scene?.zones || []).filter(z => !z.cam && z.name !
 const zoneByName = n => (state.scene?.zones || []).find(z => z.name === n);
 const chip = n => {
   const z = zoneByName(n);
-  return `<span class="chip" style="background:${z?.color || '#5a687d'}">${escape(n)}</span>`;
+  return `<span class="chip" style="--mark:${z?.color || '#5a687d'}">${escape(n)}</span>`;
 };
 
 /* ───────── 설정 팝오버 ───────── */
@@ -166,6 +166,7 @@ async function useScene(file) {
   let ci = 0;
   (s.zones || []).forEach(z => {
     z.cam = z.name === '카메라' || /^CAM/i.test(z.name);
+    delete z.thumbnail;
     if (z.art && file==='gallery.json') z.img = artwork(z,ci);
     if (z.img && !/^data:image\/(png|jpeg|webp);base64,/i.test(z.img)) z.img = null;
     if(!/^#[\da-f]{6}$/i.test(z.color)) z.color=null;
@@ -174,6 +175,7 @@ async function useScene(file) {
   });
   state.scene = s;
   state.verifyHistory = [];
+  delete $('#bars').dataset.order;
   $('#pitchSlider').value = s.cams?.[0]?.pitch || 0;
   $('#pitchVal').textContent=$('#pitchSlider').value+'°';
   $('#verifyResult').textContent='카메라를 켠 뒤 한 사람을 선택해 주세요.';
@@ -198,7 +200,7 @@ function startPreview(){
   state.selectedId=null;
   $('#modeLabel').classList.remove('live');
   $('#modeLabel').textContent='시연 중';
-  $('#stageNote').textContent='예시 데이터 · 카메라를 켜면 내 시선이 나타나요';
+  $('#stageNote').textContent='가상 관람객을 눌러 기록을 확인하세요.';
   $('#stageTitle').textContent=state.scene.title;
   $('#lensBtn').hidden=$('#quickVerifyBtn').hidden=true;
 }
@@ -386,6 +388,7 @@ function applyLivePayload(d) {
 async function startServerCam() {
   if (state.running) { await stopAll(); syncMode('측정 종료','리포트에서 이번 체험을 확인하세요.'); return; }
   setBusy(true);
+  if(exhibitionOrbit) viewer.setOrbit(false);
   state.preview=null;
   resetLocalStats();
   syncMode('준비 중','카메라와 모델을 준비하고 있어요.');
@@ -713,6 +716,7 @@ $('#simDemoBtn').onclick = () => {
 async function stopAll() {
   const wasRunning=state.running;
   state.running = false;
+  if(exhibitionOrbit) viewer.setOrbit(false);
   state.preview=null;
   state.videoData=null;
   if(viewer.review) viewer.setReview(false);
@@ -836,7 +840,15 @@ $('#pitchSlider').onchange=e=>{
 $('#verifyPerson').onchange=e=>{state.selectedId=+e.target.value;};
 $('#fullBtn').onclick=async()=>{
   if(document.fullscreenElement) await document.exitFullscreen();
-  else await document.documentElement.requestFullscreen().catch(()=>toast('F11로 전체 화면을 열어 주세요.'));
+  else if(document.body.classList.contains('exhibiting')) setExhibition(false);
+  else {
+    try { await document.documentElement.requestFullscreen(); }
+    catch {
+      // 임베디드 브라우저 등이 전체 화면을 허용하지 않아도 전시 조작은 유지한다.
+      setExhibition(true);
+      toast('전시 모드입니다. 브라우저 메뉴까지 숨기려면 F11을 누르세요.');
+    }
+  }
 };
 function renderVerifyBox(latest) {
   const pair=(label,key,suffix)=>'<div class="verify-metric">'+label+'<b>'+latest.before[key]+suffix+' → '+latest[key]+suffix+'</b></div>';
@@ -846,17 +858,37 @@ function renderVerifyBox(latest) {
 }
 
 // 3D 뷰 컨트롤
-document.querySelectorAll('.view-tools button[data-preset]').forEach(b => {
-  b.onclick = () => {
-    document.querySelectorAll('.view-tools button[data-preset]').forEach(x => x.classList.remove('on'));
-    b.classList.add('on');
-    viewer.setPreset(b.dataset.preset);
-  };
-});
-$('#spin').onclick = () => {
-  viewer.autoRotate = !viewer.autoRotate;
-  $('#spin').classList.toggle('on', viewer.autoRotate);
+const presets=document.querySelectorAll('.view-tools button[data-preset]');
+let exhibitionOrbit=false;
+viewer.onViewChange=(preset,moving)=>{
+  for(const b of presets) b.classList.toggle('on',b.dataset.preset===preset);
+  $('#spin').classList.toggle('on',moving);
+  $('#spin').setAttribute('aria-pressed',String(moving));
+  if(!moving) exhibitionOrbit=false;
 };
+for(const b of presets) b.onclick=()=>viewer.setPreset(b.dataset.preset);
+$('#spin').onclick=()=>{
+  exhibitionOrbit=false;
+  viewer.setOrbit(!viewer.autoRotate);
+};
+function setExhibition(active) {
+  document.body.classList.toggle('exhibiting',active);
+  const btn=$('#fullBtn');
+  btn.setAttribute('aria-pressed',String(active));
+  btn.title=active?'전시 종료':'전시 전체 화면';
+  btn.setAttribute('aria-label',btn.title);
+  btn.querySelector('span').hidden=!active;
+  if(active && state.preview && !viewer.reduced.matches && !viewer.autoRotate &&
+      viewer.preset==='iso' && !$('#page-radar').hidden){
+    exhibitionOrbit=true;
+    viewer.setOrbit(true);
+  } else if(exhibitionOrbit) viewer.setOrbit(false);
+}
+document.addEventListener('fullscreenchange',()=>setExhibition(!!document.fullscreenElement));
+document.addEventListener('keydown',e=>{
+  if(e.key==='Escape' && document.body.classList.contains('exhibiting') && !document.fullscreenElement)
+    setExhibition(false);
+});
 $('#cloudChk').onchange = e => {state.autoHidCloud=false; viewer.setCloudVisible(e.target.checked);};
 $('#heatChk').onchange = e => viewer.setHeatmapVisible(e.target.checked);
 
@@ -868,7 +900,7 @@ function renderDashboard() {
   if(!ppl.some(p=>p.id===state.selectedId)) state.selectedId=ppl[0]?.id??null;
   const sp=ppl.find(p=>p.id===state.selectedId);
   const items=ppl.map(p=>'<button class="person '+(p.id===state.selectedId?'on':'')+'" data-vid="'+p.id+
-    '" style="--person:'+(zoneByName(p.looking_at)?.color||'#abbac0')+'">#'+String(p.id).padStart(2,'0')+'</button>').join('');
+    '" aria-pressed="'+(p.id===state.selectedId)+'" aria-label="관람객 '+p.id+'">'+String(p.id).padStart(2,'0')+'</button>').join('');
   const roster=items || '<span class="note">감지된 관람객이 없어요.</span>';
   if($('#roster').dataset.signature!==roster) {
     $('#roster').innerHTML=roster; $('#roster').dataset.signature=roster;
@@ -883,15 +915,19 @@ function renderDashboard() {
   viewer.selectedId=sp?.id;
   const z=zoneByName(sp?.looking_at);
   const focus=$('#focus');
-  focus.style.setProperty('--zc', z?.color||'#8fa5ab');
   const focusKey=[sp?.id,z?.name,state.src,state.file].join('|');
   if(focus.dataset.key!==focusKey || !focus.querySelector('.readout')){
     focus.dataset.key=focusKey;
-    focus.innerHTML='<div class="who">'+(sp?'#'+String(sp.id).padStart(2,'0')+'  ·  현재 시선':'현재 시선')+'</div>'+
-      '<div class="readout"><div><strong>'+escape(z?.name || (sp?'구역 밖':'대기 중'))+'</strong>'+
-      '<div class="duration"></div></div>'+(z?.img?'<img src="'+z.img+'" alt="">':'')+'</div><div class="detail"></div>';
+    focus.innerHTML='<div class="readout"><div><div class="who">'+(sp?'관람객 '+String(sp.id).padStart(2,'0')+'의 시선':'현재 시선')+'</div>'+
+      '<strong>'+escape(z?.name || (sp?'구역 밖':'대기 중'))+'</strong>'+
+      '<div class="duration"></div><div class="detail"></div></div>'+(z?.img?'<img src="'+z.img+'" alt="">':'')+'</div>';
   }
-  focus.querySelector('.duration').textContent=z?(sp.cur_sec||0).toFixed(1)+'초':'';
+  const duration=focus.querySelector('.duration');
+  const seconds=z?(sp.cur_sec||0).toFixed(1):'';
+  if(duration.dataset.time!==seconds){
+    duration.dataset.time=seconds;
+    duration.innerHTML=seconds?seconds+'<small>초</small>':'';
+  }
   focus.querySelector('.detail').textContent=sp ? '거리 '+Math.round(Math.hypot(...sp.pos_cm))+' cm'+
     (sp.jitter_deg!=null?'   ·   지터 '+sp.jitter_deg.toFixed(2)+'°':'')+(sp.calibrated?'   ·   보정됨':''):'';
   const totals=st.totals||{};
@@ -899,14 +935,24 @@ function renderDashboard() {
   const sum=ps.reduce((s,p)=>s+(totals[p.name]||0),0);
   $('#kpiTotal').textContent=(st.total_visitors||0)+'명';
   $('#kpiSec').textContent=sum.toFixed(1)+'초';
-  $('#bars').innerHTML=ps.map((q,i)=>{
-    const time=totals[q.name]||0;
-    return '<div class="bar" style="--bar:'+q.color+'"><span class="rank">0'+(i+1)+'</span><b>'+escape(q.name)+
-      '</b><span class="track"><i style="width:'+time/Math.max(sum,.1)*100+'%"></i></span><em>'+time.toFixed(1)+'초</em></div>';
-  }).join('');
+  // 썸네일은 순위나 장면이 바뀔 때만 생성한다.
+  const bars=$('#bars');
+  const order=JSON.stringify([state.file,...ps.map(q=>q.name)]);
+  if(bars.dataset.order!==order){
+    bars.dataset.order=order;
+    bars.innerHTML=ps.map((q,i)=>{
+      const thumb=q.img?'<img src="'+(q.thumbnail||q.img)+'" alt="">':'<span class="mini-print" style="--bar:'+q.color+'"></span>';
+      return '<div class="bar"><span class="rank">'+String(i+1).padStart(2,'0')+'</span>'+thumb+
+        '<b>'+escape(q.name)+'</b><span class="track"><i></i></span><em></em></div>';
+    }).join('');
+  }
+  ps.forEach((q,i)=>{
+    const row=bars.children[i], time=totals[q.name]||0;
+    row.querySelector('i').style.width=time/Math.max(sum,.1)*100+'%';
+    row.querySelector('em').textContent=time.toFixed(1)+'초';
+  });
   const seq=sp?.seq||[];
   $('#path').innerHTML=seq.length ? seq.slice(-5).map(chip).join('<span class="arr">→</span>') : '<span class="note">첫 응시를 기다리고 있어요.</span>';
-  $('#pathInfo').textContent=sp?'#'+sp.id:'';
   if (!$('#page-report').hidden) renderReport();
   const al = st.alerts?.[0];
   if (al) {
@@ -923,8 +969,14 @@ function renderDashboard() {
 function renderReport() {
   const st = state.videoData?.summary || state.liveState;
   const demo = state.preview || state.src==='sim';
-  $('#reportTitle').textContent=demo?'시연 리포트 · 예시 데이터':state.videoData?'전체 영상 리포트':'체험 리포트';
-  $('#csvBtn').disabled=$('#jsonBtn').disabled=!!demo;
+  $('.report-hero').classList.toggle('measuring',state.running);
+  $('.verify-panel').hidden=!state.running && (state.src!=='server_cam' || !state.verifyHistory.length);
+  $('#reportTitle').textContent=demo?'가상 관람객 기록':state.videoData?'영상 관람 기록':'관람 기록';
+  $('#reportContext').textContent=[state.scene?.title,
+    state.videoData ? timeLabel(state.videoData.duration)+' 전체 영상' : demo ? '시뮬레이션 예시' : state.running ? '실시간 측정 중' : st.total_visitors ? '측정 종료' : '기록 없음'
+  ].filter(Boolean).join('  /  ');
+  $('#reportExports').hidden=!!demo;
+  $('.verify-panel .ctrl-grp').hidden=!state.running;
   const ps = products();
   const totMap = st.totals || {};
   const uniq = st.unique_counts || {};
@@ -934,32 +986,35 @@ function renderReport() {
 
   $('#reportKpis').innerHTML = `
     <div class="kpi"><small>누적 방문객</small><b>${st.total_visitors || 0}명</b></div>
-    <div class="kpi"><small>총 시선 집중 시간</small><b>${sumSec.toFixed(1)}초</b></div>
-    <div class="kpi"><small>최고 주목 포스터</small><b>${top && (totMap[top.name] || 0) > 0 ? escape(top.name) : '-'}</b></div>
-    <div class="kpi"><small>감지된 시선 전환</small><b>${(st.transitions || []).reduce((a, b) => a + b.n, 0)}회</b></div>`;
+    <div class="kpi"><small>총 응시 시간</small><b>${sumSec.toFixed(1)}초</b></div>
+    <div class="kpi"><small>가장 오래 본 포스터</small><b>${top && (totMap[top.name] || 0) > 0 ? escape(top.name) : '-'}</b></div>
+    <div class="kpi"><small>포스터 간 이동</small><b>${(st.transitions || []).reduce((a, b) => a + b.n, 0)}회</b></div>`;
 
   $('#reportJourneys').innerHTML=[...state.journeys.values()].slice(-20).reverse().map(p=>{
     const ranked=Object.entries(p.dwell).sort((a,b)=>b[1]-a[1]);
     const best=ranked[0];
-    return '<div class="journey"><b>#'+p.id+'</b><div class="path">'+p.seq.map(chip).join('<span>→</span>')+'</div><span>'+
+    return '<div class="journey"><b>'+String(p.id).padStart(2,'0')+'</b><div class="path">'+p.seq.map(chip).join('<span>→</span>')+'</div><span>'+
       (best?escape(best[0])+' · '+best[1].toFixed(1)+'초':'응시 대기')+'</span></div>';
   }).join('') || '<span class="note">아직 기록된 동선이 없어요.</span>';
+  const headers=Array.from($('#reportTbl thead tr').cells,cell=>escape(cell.textContent));
   $('#reportTbl tbody').innerHTML = [...ps]
     .sort((a, b) => (totMap[b.name] || 0) - (totMap[a.name] || 0))
     .map(q => {
       const s = totMap[q.name] || 0, u = uniq[q.name] || 0, f = fix[q.name] || 0;
       const pct = sumSec > 0 ? (s / sumSec * 100).toFixed(1) : '0.0';
       const avg = f > 0 ? (s / f).toFixed(1) : '0.0';
-      return `<tr><td><span style="color:${q.color};font-weight:800">●</span> <b>${escape(q.name)}</b></td><td>${s.toFixed(1)}초</td><td>${pct}%</td><td>${u}명</td><td>${f}회</td><td>${avg}초</td></tr>`;
+      const share=`<span class="share"><span class="track"><i style="width:${pct}%"></i></span>${pct}%</span>`;
+      const values=[chip(q.name),s.toFixed(1)+'초',share,u+'명',f+'회',avg+'초'];
+      return '<tr>'+values.map((v,i)=>`<td data-label="${headers[i]}">${v}</td>`).join('')+'</tr>';
     }).join('');
 
   $('#reportFlows').innerHTML = (st.transitions || []).length
     ? st.transitions.map(t => `<div class="flow-item"><span>${escape(t.from)} → ${escape(t.to)}</span><b>${t.n}회</b></div>`).join('')
     : '<p class="note">아직 시선 전환 데이터가 없습니다.</p>';
 
-  $('#reportAlerts').innerHTML = (st.alerts || []).length
-    ? st.alerts.map(a => `<div class="flow-item"><span>${escape(a.msg)}</span><small>${a.sec}s</small></div>`).join('')
-    : '<p class="note">6초 이상 집중 응시한 관람객 알림이 여기 기록됩니다.</p>';
+  $('#longVisits').hidden=!st.alerts?.length;
+  $('#reportAlerts').innerHTML = (st.alerts || []).map(a =>
+    `<div class="flow-item"><span>${escape(a.msg)}</span><small>${a.sec}초</small></div>`).join('');
 }
 
 $('#csvBtn').onclick = () => {

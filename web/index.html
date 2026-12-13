@@ -17,22 +17,58 @@
 <body>
 <header class="top">
   <div class="brand">
-    <svg width="37" height="32" viewBox="0 0 40 32" fill="none" aria-hidden="true">
-      <path d="M2 16Q20 -9 38 16Q20 41 2 16Z" stroke="currentColor" stroke-width="2.5"/>
-      <circle cx="20" cy="16" r="8" fill="currentColor"/><circle cx="23" cy="13" r="3" fill="#0a1012"/>
+    <svg width="47" height="33" viewBox="0 0 50 34" fill="none" aria-hidden="true">
+      <g stroke="currentColor" stroke-width="2.9">
+        <ellipse cx="18" cy="17" rx="11.5" ry="17.3" transform="rotate(51 18 17)"/>
+        <ellipse cx="31" cy="17" rx="11.5" ry="17.3" transform="rotate(51 31 17)"/>
+      </g>
+      <circle cx="24.5" cy="17" r="5.7" fill="#f0441e"/>
     </svg><b>EyeView</b>
   </div>
 
   <nav class="tabs" id="tabs">
     <button data-page="radar" class="on">시선 지도</button>
     <button data-page="scan">공간 스캔</button>
-    <button data-page="report">검증 · 리포트</button>
+    <button data-page="report">관람 리포트</button>
   </nav>
 
   <div class="top-right">
 
-    <label class="scene-pick">공간 <select id="sceneSel"></select></label>
-    <button id="fullBtn" title="전시 전체 화면" aria-label="전시 전체 화면"><svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M2 8V2H8M12 2H18V8M18 12V18H12M8 18H2V12"/></svg></button>
+      <div class="gear-wrap">
+        <button class="mini" id="gearBtn" title="카메라 및 화면 설정" aria-label="설정">
+          <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+            <path d="M1 6h4m4 0h10M1 14h10m4 0h4"/><circle cx="7" cy="6" r="2"/><circle cx="13" cy="14" r="2"/>
+          </svg><span>설정</span></button>
+        <div class="gear-pop" id="gearPop" hidden>
+          <div id="sysPill" class="mono"></div>
+          <div class="pop-row" id="camGroup">
+            <label>카메라</label>
+            <select id="camSel" aria-label="입력 카메라"><option value="0">카메라 0</option></select>
+            <button class="mini" id="probeBtn">탐색</button>
+          </div>
+          <div class="pop-row" id="fovGroup"></div>
+          <div class="pop-row">
+            <label>허용각</label>
+            <input type="range" id="tolSlider" min="4" max="25" value="12" step="1">
+            <span class="mono" id="tolVal">12°</span>
+          </div>
+          <div class="pop-row">
+            <label class="chk"><input type="checkbox" id="flipChk"> 화면 좌우 반전</label>
+            <label class="chk"><input type="checkbox" id="blurChk" checked> 얼굴 블러</label>
+          </div>
+          <div class="pop-row"><label for="pitchSlider">위로 기울인 각도</label>
+            <input type="range" id="pitchSlider" min="-30" max="35" value="0"><span class="mono" id="pitchVal">0°</span></div>
+          <div class="pop-row"><label class="chk"><input type="checkbox" id="preciseChk" checked> 고해상도 추론</label>
+            <label class="chk"><input type="checkbox" id="stableChk" checked> 시선 안정화</label></div>
+          <label class="chk"><input type="checkbox" id="toneChk" checked> 보정·검증 안내음</label>
+          <p class="note">입력과 추론 옵션은 다음 시작부터 적용돼요. 수평 화각은 웹캠 사양을 알 때만 바꿔 주세요.</p>
+          <div class="pop-row view-tools">
+            <label class="chk"><input type="checkbox" id="cloudChk" checked> 스캔 공간</label>
+            <label class="chk"><input type="checkbox" id="heatChk" checked> 히트맵</label>
+          </div>
+        </div>
+      </div>
+    <button id="fullBtn" title="전시 전체 화면" aria-label="전시 전체 화면" aria-pressed="false"><span hidden>전시 종료</span><svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M2 8V2H8M12 2H18V8M18 12V18H12M8 18H2V12"/></svg></button>
   </div>
 </header>
 
@@ -41,23 +77,34 @@
   <section class="scan-main pane">
     <ol class="steps" id="steps">
       <li class="on">사진 올리기</li>
-      <li>카메라 위치 클릭</li>
-      <li>포스터 구역 지정</li>
+      <li>카메라 위치</li>
+      <li>포스터 지정</li>
       <li>저장 및 시작</li>
     </ol>
 
     <div class="scan-start" id="drop">
       <div class="quick-bar">
-        <span>사진 없이 바로 테스트</span>
+        <span>사진 없이 시작하기</span>
         <button class="accent" id="quickDeskBtn">내 자리 좌·우 2구역</button>
         <button class="accent" id="quickBoothBtn">전시 부스 4구역</button>
       </div>
       <div class="drop-box">
         <input type="file" id="photoIn" accept="image/*,video/*" multiple>
         <div class="drop-in">
-          <b>부스 사진을 올려 3D 공간 만들기</b>
-          <span>카메라와 포스터가 함께 나온 정면 사진을 올리세요. 여러 각도에서 찍은 사진 3~5장도 사용할 수 있어요.</span>
-          <em>여기를 클릭하거나 사진 파일을 끌어다 놓으세요</em>
+          <svg viewBox="0 0 380 208" width="380" height="208" fill="none" aria-hidden="true">
+            <g stroke="#292922" stroke-width="1.5" stroke-linejoin="round">
+              <path fill="#e4e3da" d="m67 122 164-53 89 45-156 64Z"/>
+              <path fill="#fffdf4" d="m67 122 164-53V9L67 49Z"/>
+              <path fill="#1e211e" d="m85 105 34-11V51L85 60Z"/>
+              <path fill="#ff5835" d="m132 90 33-10V39l-33 9Z"/>
+              <path fill="#f1c64d" d="m180 75 33-10V27l-33 9Z"/>
+              <path stroke-dasharray="4 4" d="M85 105l101 50 95-37-68-53 M165 80l76 53"/>
+            </g>
+            <path stroke="#fa4923" stroke-width="3" d="M23 61V23h42M315 23h42v38M23 147v38h42M315 185h42v-38"/>
+          </svg>
+          <b>사진으로 공간 만들기</b>
+          <span>포스터와 카메라가 함께 보이는 사진을 올리세요.<br>여러 각도에서 찍은 사진 3~5장이나 영상도 사용할 수 있습니다.</span>
+          <em>사진 또는 영상 선택 &nbsp; ↗</em>
         </div>
       </div>
     </div>
@@ -129,11 +176,10 @@
 <main class="page" id="page-radar">
   <section class="stage-col">
     <div class="control-rail">
-      <div class="source-indicator" id="modeLabel">시연 중</div>
       <div class="seg" id="srcSeg">
         <button data-src="server_cam" class="on">카메라</button>
         <button data-src="video">영상 재생</button>
-        <button data-src="sim">직접 조작</button>
+        <button data-src="sim">시뮬레이션</button>
       </div>
 
       <div id="videoGroup" class="ctrl-grp" hidden>
@@ -146,48 +192,23 @@
 
       <span class="progress" id="prog" hidden><i></i><b></b></span>
 
-      <div class="gear-wrap">
-        <button class="mini" id="gearBtn">설정</button>
-        <div class="gear-pop" id="gearPop" hidden>
-          <div id="sysPill" class="mono"></div>
-          <div class="pop-row" id="camGroup">
-            <label>카메라</label>
-            <select id="camSel" aria-label="입력 카메라"><option value="0">카메라 0</option></select>
-            <button class="mini" id="probeBtn">탐색</button>
-          </div>
-          <div class="pop-row" id="fovGroup"></div>
-          <div class="pop-row">
-            <label>허용각</label>
-            <input type="range" id="tolSlider" min="4" max="25" value="12" step="1">
-            <span class="mono" id="tolVal">12°</span>
-          </div>
-          <div class="pop-row">
-            <label class="chk"><input type="checkbox" id="flipChk"> 화면 좌우 반전</label>
-            <label class="chk"><input type="checkbox" id="blurChk" checked> 얼굴 블러</label>
-          </div>
-          <div class="pop-row"><label for="pitchSlider">위로 기울인 각도</label>
-            <input type="range" id="pitchSlider" min="-30" max="35" value="0"><span class="mono" id="pitchVal">0°</span></div>
-          <div class="pop-row"><label class="chk"><input type="checkbox" id="preciseChk" checked> 고해상도 추론</label>
-            <label class="chk"><input type="checkbox" id="stableChk" checked> 시선 안정화</label></div>
-          <label class="chk"><input type="checkbox" id="toneChk" checked> 보정·검증 안내음</label>
-          <p class="note">입력과 추론 옵션은 다음 시작부터 적용돼요. 수평 화각은 웹캠 사양을 알 때만 바꿔 주세요.</p>
-          <div class="pop-row view-tools">
-            <label class="chk"><input type="checkbox" id="cloudChk" checked> 스캔 공간</label>
-            <label class="chk"><input type="checkbox" id="heatChk" checked> 히트맵</label>
-          </div>
-        </div>
-      </div>
+
     </div>
 
     <div class="stage">
       <div id="booth3d"></div>
       <div class="stage-caption">
-        <span id="stageTitle">시선 지도</span>
+        <div class="stage-state"><span class="source-indicator" id="modeLabel">시연 중</span></div>
+        <label class="scene-pick">
+          <span id="stageTitle">시선 지도</span>
+          <svg width="18" height="12" viewBox="0 0 18 12" fill="none" aria-hidden="true"><path d="m1 2 8 8 8-8" stroke="currentColor" stroke-width="2.2"/></svg>
+          <select id="sceneSel" aria-label="공간 선택"></select>
+        </label>
         <span id="stageNote">카메라를 켜면 내 시선이 나타나요</span>
       </div>
       <div class="stage-tools view-tools">
         <button data-preset="iso" class="on">입체</button><button data-preset="front">정면</button>
-        <button data-preset="top">평면</button><button id="spin" aria-label="자동 회전">↻</button>
+        <button data-preset="top">평면</button><button id="spin" aria-label="자동 회전" aria-pressed="false" title="전시 벽 앞에서 자동 회전"><svg width="21" height="18" viewBox="0 0 22 18" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M10 14c-5-.3-8-2-8-5s4-5 9-5 9 2 9 5c0 2-1 3-3 4M7 10l4 4-5 2"/></svg></button>
       </div>
 
       <!-- 시뮬레이션 패널 -->
@@ -219,7 +240,7 @@
 
 
       <div class="legend mono" id="stageLegend">
-        <span>드래그로 회전 · 휠로 확대</span>
+        <span>드래그로 회전 &nbsp; / &nbsp; 휠로 확대</span>
       </div>
     </div>
 
@@ -248,12 +269,12 @@
       <div class="roster" id="roster"></div>
     </section>
     <section class="rail-sec focus" id="focus"></section>
-    <section class="rail-sec">
-      <div class="sec-h"><h3>시선 이동</h3><span class="sub mono" id="pathInfo"></span></div>
+    <section class="rail-sec route">
+      <h3>본 순서</h3>
       <div class="path" id="path"></div>
     </section>
     <section class="rail-sec ranks">
-      <div class="sec-h"><h3>관심도 순위</h3><span class="sub">누적 응시 시간</span></div>
+      <div class="sec-h"><h3>포스터 순위</h3><span class="sub">누적 응시 시간</span></div>
       <div id="bars"></div>
     </section>
     <section class="telemetry-strip">
@@ -272,7 +293,7 @@
       <div class="sec-h">
         <div>
           <h2>시선 정확도 검증</h2>
-          <p class="note">관람객을 선택하고 포스터 중앙을 3초간 바라보세요. 실제 면 안에 들어온 시선만 적중으로 셉니다.</p>
+          <p class="note">관람객을 선택하고 포스터 중앙을 3초간 바라보세요. 포스터 안에 닿은 시선만 집계합니다.</p>
         </div>
         <div class="ctrl-grp">
           <select id="verifyPerson" aria-label="검증할 관람객"></select>
@@ -289,24 +310,24 @@
 
     <div class="sec-h report-head">
       <div>
-        <h2><span id="reportTitle">체험 리포트</span></h2>
-        <p class="note">구역별 통계는 CSV로, 개인별 동선과 검증 결과는 JSON으로 저장할 수 있어요.</p>
+        <h2><span id="reportTitle">관람 리포트</span></h2>
+        <p class="note" id="reportContext"></p>
       </div>
-      <div class="ctrl-grp">
-        <button class="primary" id="csvBtn">CSV 저장</button>
-        <button id="jsonBtn">JSON 저장</button>
+      <div class="ctrl-grp" id="reportExports">
+        <button class="primary" id="csvBtn">포스터 통계 CSV</button>
+        <button id="jsonBtn">개인별 기록 JSON</button>
       </div>
     </div>
 
     <div class="report-kpis" id="reportKpis"></div>
 
     <section class="report-pane">
-      <div class="sec-h"><h3>관람객별 시선 동선</h3><span class="sub">최근 20명 · 가장 오래 본 곳</span></div>
+      <div class="sec-h"><h3>관람객별로 본 순서</h3><span class="sub">최근 20명 · 가장 오래 본 곳</span></div>
       <div id="reportJourneys"></div>
     </section>
     <div class="report-grid">
       <div class="report-pane">
-        <h3>포스터별 상세 지표</h3>
+        <h3>포스터별 기록</h3>
         <table class="tbl" id="reportTbl">
           <thead>
             <tr><th>포스터</th><th>누적 응시</th><th>점유율</th><th>관심 방문자</th><th>고정 횟수</th><th>평균 응시</th></tr>
@@ -315,10 +336,12 @@
         </table>
       </div>
       <div class="report-pane">
-        <h3>주요 시선 전환 (A → B)</h3>
+        <h3>포스터 간 이동 횟수</h3>
         <div id="reportFlows" class="flow-list"></div>
-        <h3 style="margin-top:18px">집중 응시 알림 로그</h3>
-        <div id="reportAlerts" class="alert-log"></div>
+        <section id="longVisits" hidden>
+          <h3 style="margin-top:18px">6초 이상 머문 곳</h3>
+          <div id="reportAlerts" class="alert-log"></div>
+        </section>
       </div>
     </div>
   </section>
