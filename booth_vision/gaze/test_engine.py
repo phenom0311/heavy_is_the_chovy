@@ -2,7 +2,7 @@
 import unittest
 import numpy as np
 
-from engine import GazeService, MultiPersonTracker
+from engine import GazeService, MultiPersonTracker, angular_rms
 from geometry import ray_from_angles
 from multiview import Cam
 
@@ -15,6 +15,11 @@ def observation(x, yaw=0, score=.99, depth=160):
 
 
 class TrackingTests(unittest.TestCase):
+    def test_jitter_ignores_ray_length(self):
+        ray = np.array([.05, 0, -.99])
+        self.assertLess(angular_rms([ray, ray*2]), .00001)
+        self.assertAlmostEqual(angular_rms([ray_from_angles(i, 0) for i in [-3, 3]]), 3.)
+
     def test_crossing(self):
         tracker = MultiPersonTracker([ZONE])
         for i in range(55):

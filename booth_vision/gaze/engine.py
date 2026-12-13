@@ -256,6 +256,8 @@ def gaze_local_angles(p0: float, p1: float, flip_x: bool = False, flip_y: bool =
 def angular_rms(rays):
     """평균 시선 주변의 구면 각거리 RMS (도)."""
     r = np.asarray(rays, float)
+    # 저장된 시선은 소수 네 자리로 반올림돼 있다. 길이 오차가 각도 오차로 섞이지 않게 한다.
+    r = r / np.linalg.norm(r, axis=1, keepdims=True).clip(min=1e-9)
     mean = r.mean(axis=0)
     mean /= max(np.linalg.norm(mean), 1e-9)
     angles = np.degrees(np.arccos(np.clip(r @ mean, -1, 1)))

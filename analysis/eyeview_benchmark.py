@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "booth_vision" / "gaze"))
 from engine import GazeService, angular_rms, open_cam_capture
 from gaze_calib import angle_between
+from geometry import angles_of
 
 
 def evaluate(frames, fps, objects, order):
@@ -72,6 +73,47 @@ def replica_load(service, cap, count):
               f"min={min(counts)} peak={max(counts)} IDs={state['total_visitors']}")
 
 
+def lens_comparison(service, cap):
+    """Windows 안내음 두 번 이후 2초 렌즈 보정과 별도 3.2초 평가. 영상은 저장하지 않는다."""
+    import winsound
+    ok, frame = cap.read()
+    if not ok:
+        raise RuntimeError("No frames")
+    service.process_frames([frame], build_preview=False)
+    winsound.Beep(750, 240)
+    winsound.Beep(1050, 240)
+    rows, person, frames = [], None, 0
+    try:
+        start = time.monotonic()
+        while True:
+            ok, frame = cap.read()
+            if not ok:
+                raise RuntimeError("Camera disconnected")
+            t = time.monotonic() - start
+            if t >= 7.2:
+                break
+            state = service.process_frames([frame], build_preview=False)
+            if t >= .8 and person is None:
+                if state["active_count"] != 1:
+                    raise RuntimeError("Exactly one participant required")
+                person = next(p["id"] for p in state["people"] if p["visible"])
+                service.start_calibration("lens", duration=2., person_id=person)
+            if t >= 4:
+                frames += 1
+                v = service.tracker.visitors.get(person)
+                if v and v.mapping and any(p["id"] == person and p["visible"] for p in state["people"]):
+                    rows.append((v.H.copy(), v.base_ray.copy(), v.r.copy()))
+    finally:
+        winsound.Beep(550, 500)
+    if len(rows) < max(5, frames * .65):
+        raise RuntimeError("Insufficient calibrated samples")
+    print(f"CAM0 lens hold: n={len(rows)}/{frames} fps={frames / 3.2:.1f}")
+    for k, label in ((1, "Before"), (2, "After")):
+        errs = [angle_between(row[0], *angles_of(row[k]), dict(x=0, y=0, d=0)) for row in rows]
+        print(f"{label}: mean={np.mean(errs):.2f}deg within 5deg={100*np.mean(np.array(errs)<=5):.1f}% "
+              f"jitter RMS={angular_rms([row[k] for row in rows]):.2f}deg")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group()
@@ -81,23 +123,31 @@ def main():
     parser.add_argument("--sample", default="board4z_13243.mp4")
     parser.add_argument("--legacy", action="store_true")
     parser.add_argument("--lens", action="store_true", help="Participant looks at CAM0 throughout capture")
+    parser.add_argument("--calibrate", action="store_true", help="Compare lens accuracy before/after calibration")
     args = parser.parse_args()
-    samples = ROOT / "web" / "samples"
-    sample = next(s for s in json.loads((samples / "index.json").read_text(encoding="utf8"))
-                  if s["file"] == args.sample)
-    sc = json.loads((ROOT / "web" / "scenes" / sample["scene"]).read_text(encoding="utf8"))
+    live = args.camera is not None
+    if (args.lens and not live) or (args.calibrate and not args.lens):
+        parser.error("Use --camera N --lens [--calibrate]")
     service = GazeService()
-    service.configure_scene(sc["zones"], sc.get("cams"))
+    if live:
+        service.configure_scene([dict(name="LENS", x=0, y=0, d=0, w=20, h=20)])
+    else:
+        samples = ROOT / "web" / "samples"
+        sample = next(s for s in json.loads((samples / "index.json").read_text(encoding="utf8"))
+                      if s["file"] == args.sample)
+        sc = json.loads((ROOT / "web" / "scenes" / sample["scene"]).read_text(encoding="utf8"))
+        service.configure_scene(sc["zones"], sc.get("cams"))
     detector = service.detector()
     if args.legacy:
         detector.precise = False
         service.tracker.stabilize = False
-    live = args.camera is not None
     cap = open_cam_capture(args.camera) if live else cv2.VideoCapture(str(samples / sample["file"]))
     if cap is None or not cap.isOpened():
         raise RuntimeError("Camera or video unavailable")
     frames = []
     try:
+        if args.calibrate:
+            return lens_comparison(service, cap)
         if args.replicas:
             return replica_load(service, cap, (3, 8))
         fps = cap.get(cv2.CAP_PROP_FPS) or 30
@@ -123,7 +173,7 @@ def main():
         elapsed = time.perf_counter() - start
     finally:
         cap.release()
-        if live and args.lens:
+        if live and args.lens and not args.calibrate:
             import winsound
             winsound.Beep(500, 550)
     observed = [[p for p in row if p["visible"]] for row in frames]
