@@ -11,26 +11,28 @@
   }
 }
 </script>
+<link rel="icon" href="data:,">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <header class="top">
   <div class="brand">
-    <span class="dot"></span>
-    <b>EyeView</b>
-    <span class="sep">/</span>
-    <small>3D 시선 분석</small>
+    <svg width="37" height="32" viewBox="0 0 40 32" fill="none" aria-hidden="true">
+      <path d="M2 16Q20 -9 38 16Q20 41 2 16Z" stroke="currentColor" stroke-width="2.5"/>
+      <circle cx="20" cy="16" r="8" fill="currentColor"/><circle cx="23" cy="13" r="3" fill="#0a1012"/>
+    </svg><b>EyeView</b>
   </div>
 
   <nav class="tabs" id="tabs">
-    <button data-page="scan"><i>1</i>부스 만들기</button>
-    <button data-page="radar" class="on"><i>2</i>실시간 시선 추적</button>
-    <button data-page="report"><i>3</i>정확도 검증 · 통계</button>
+    <button data-page="radar" class="on">시선 지도</button>
+    <button data-page="scan">공간 스캔</button>
+    <button data-page="report">검증 · 리포트</button>
   </nav>
 
   <div class="top-right">
-    <span class="sys-pill mono" id="sysPill">CHECK</span>
-    <label class="scene-pick">부스 <select id="sceneSel"></select></label>
+
+    <label class="scene-pick">공간 <select id="sceneSel"></select></label>
+    <button id="fullBtn" title="전시 전체 화면" aria-label="전시 전체 화면"><svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M2 8V2H8M12 2H18V8M18 12V18H12M8 18H2V12"/></svg></button>
   </div>
 </header>
 
@@ -46,7 +48,7 @@
 
     <div class="scan-start" id="drop">
       <div class="quick-bar">
-        <span>사진 없이 바로 테스트:</span>
+        <span>사진 없이 바로 테스트</span>
         <button class="accent" id="quickDeskBtn">내 자리 좌·우 2구역</button>
         <button class="accent" id="quickBoothBtn">전시 부스 4구역</button>
       </div>
@@ -54,7 +56,7 @@
         <input type="file" id="photoIn" accept="image/*,video/*" multiple>
         <div class="drop-in">
           <b>부스 사진을 올려 3D 공간 만들기</b>
-          <span>정면 사진 1장(빠름) 또는 여러 각도 사진 3~5장(입체)을 올리면 3D 부스를 자동 복원합니다</span>
+          <span>카메라와 포스터가 함께 나온 정면 사진을 올리세요. 여러 각도에서 찍은 사진 3~5장도 사용할 수 있어요.</span>
           <em>여기를 클릭하거나 사진 파일을 끌어다 놓으세요</em>
         </div>
       </div>
@@ -79,27 +81,28 @@
   <aside class="rail scan-side">
     <div class="rail-sec">
       <div class="sec-h">
-        <h3>① 지금 할 일</h3>
-        <button id="autoPosterBtn" class="accent mini">AI 포스터 자동 찾기</button>
+        <h3>위치 지정</h3>
+        <button id="autoPosterBtn" class="accent mini">포스터 자동 찾기</button>
       </div>
       <div class="seg-grid" id="pickSeg">
-        <button data-k="camera" class="on">1. 카메라 자리 찍기</button>
-        <button data-k="sam_poster">2. 포스터 클릭 추가</button>
+        <button data-k="camera" class="on">카메라 위치</button>
+        <button data-k="sam_poster">포스터 추가</button>
       </div>
       <p class="note guide-box" id="pickNote">먼저 사진에서 웹캠(정면 카메라) 위치를 한 번 클릭하세요.</p>
     </div>
 
     <div class="rail-sec">
       <div class="sec-h">
-        <h3>② 포스터 목록</h3>
+        <h3>포스터 목록</h3>
         <button id="undoBtn" class="mini">되돌리기</button>
       </div>
-      <div id="zoneList"><p class="note">포스터를 클릭하거나 ‘AI 포스터 자동 찾기’를 누르세요.</p></div>
+      <div id="zoneList"><p class="note">포스터를 클릭하거나 ‘포스터 자동 찾기’를 누르세요.</p></div>
       <div id="extraCamList" class="extra-cams"></div>
     </div>
 
     <details class="rail-sec adv-box">
       <summary>세부 조정 (박스 드래그 · 추가 카메라 · 크기 보정)</summary>
+      <button id="deepScan" class="mini">SAM으로 다시 찾기</button>
       <div class="seg-grid" id="pickSegAdv" style="margin-top:8px">
         <button data-k="box" class="mini">박스 직접 드래그</button>
         <button data-k="extra_cam" class="mini">추가 카메라(CAM1+)</button>
@@ -114,9 +117,9 @@
     </details>
 
     <div class="rail-sec">
-      <div class="sec-h"><h3>③ 저장하고 시작</h3></div>
+      <div class="sec-h"><h3>공간 저장</h3></div>
       <input id="titleIn" placeholder="부스 이름 (예: 컴에듀니온 부스)">
-      <button class="primary wide" id="saveBtn">저장하고 시선 추적 시작</button>
+      <button class="primary wide" id="saveBtn">저장하고 시선 지도 열기</button>
       <p class="status" id="scanStatus"></p>
     </div>
   </aside>
@@ -126,30 +129,33 @@
 <main class="page" id="page-radar">
   <section class="stage-col">
     <div class="control-rail">
+      <div class="source-indicator" id="modeLabel">시연 중</div>
       <div class="seg" id="srcSeg">
-        <button data-src="server_cam" class="on">내 카메라</button>
+        <button data-src="server_cam" class="on">카메라</button>
         <button data-src="video">영상 파일</button>
-        <button data-src="sim">시뮬레이션</button>
+        <button data-src="sim">직접 조작</button>
       </div>
 
       <div id="videoGroup" class="ctrl-grp" hidden>
         <select id="videoSel"></select>
       </div>
 
-      <button class="primary" id="runBtn">▶ 시선 추적 시작</button>
-      <button class="accent" id="lensBtn" title="정면 카메라 렌즈를 2초간 응시해 시선 중심을 맞춥니다">🎯 3초 시선 맞추기</button>
-      <button class="mini" id="quickVerifyBtn" title="선택한 포스터를 3초간 보며 실제 적중률을 측정합니다">정확도 테스트</button>
+      <button class="primary" id="runBtn">카메라 시작</button>
+      <button class="accent" id="lensBtn" title="정면 카메라 렌즈를 2초간 응시해 시선 중심을 맞춥니다">렌즈 보정</button>
+      <button class="mini" id="quickVerifyBtn" title="선택한 포스터를 3초간 보며 실제 적중률을 측정합니다">3초 검증</button>
 
       <span class="progress" id="prog" hidden><i></i><b></b></span>
 
       <div class="gear-wrap">
-        <button class="mini" id="gearBtn">⚙ 설정</button>
+        <button class="mini" id="gearBtn">설정</button>
         <div class="gear-pop" id="gearPop" hidden>
+          <div id="sysPill" class="mono"></div>
           <div class="pop-row" id="camGroup">
             <label>카메라</label>
-            <select id="camSel"></select>
+            <select id="camSel" aria-label="입력 카메라"><option value="0">카메라 0</option></select>
             <button class="mini" id="probeBtn">탐색</button>
           </div>
+          <div class="pop-row" id="fovGroup"></div>
           <div class="pop-row">
             <label>허용각</label>
             <input type="range" id="tolSlider" min="4" max="25" value="12" step="1">
@@ -157,14 +163,16 @@
           </div>
           <div class="pop-row">
             <label class="chk"><input type="checkbox" id="flipChk"> 화면 좌우 반전</label>
-            <label class="chk"><input type="checkbox" id="blurChk"> 얼굴 블러</label>
+            <label class="chk"><input type="checkbox" id="blurChk" checked> 얼굴 블러</label>
           </div>
+          <div class="pop-row"><label for="pitchSlider">위로 기울인 각도</label>
+            <input type="range" id="pitchSlider" min="-30" max="35" value="0"><span class="mono" id="pitchVal">0°</span></div>
+          <div class="pop-row"><label class="chk"><input type="checkbox" id="preciseChk" checked> 고해상도 추론</label>
+            <label class="chk"><input type="checkbox" id="stableChk" checked> 시선 안정화</label></div>
+          <label class="chk"><input type="checkbox" id="toneChk" checked> 보정·검증 안내음</label>
+          <p class="note">입력과 추론 옵션은 다음 시작부터 적용돼요. 수평 화각은 웹캠 사양을 알 때만 바꿔 주세요.</p>
           <div class="pop-row view-tools">
-            <button data-preset="iso" class="mini on">3D</button>
-            <button data-preset="front" class="mini">정면</button>
-            <button data-preset="top" class="mini">평면</button>
-            <button id="rotBtn" class="mini">회전</button>
-            <label class="chk"><input type="checkbox" id="cloudChk" checked> 점지도</label>
+            <label class="chk"><input type="checkbox" id="cloudChk" checked> 스캔 공간</label>
             <label class="chk"><input type="checkbox" id="heatChk" checked> 히트맵</label>
           </div>
         </div>
@@ -173,6 +181,14 @@
 
     <div class="stage">
       <div id="booth3d"></div>
+      <div class="stage-caption">
+        <span id="stageTitle">시선 지도</span>
+        <span id="stageNote">카메라를 켜면 내 시선이 나타나요</span>
+      </div>
+      <div class="stage-tools view-tools">
+        <button data-preset="iso" class="on">입체</button><button data-preset="front">정면</button>
+        <button data-preset="top">평면</button><button id="spin" aria-label="자동 회전">↻</button>
+      </div>
 
       <!-- 시뮬레이션 패널 -->
       <div class="sim-dock" id="simDock" hidden>
@@ -201,11 +217,9 @@
         <span class="pip-badge mono" id="pipBadge">LIVE</span>
       </div>
 
-      <div class="toast" id="toast" hidden></div>
+
       <div class="legend mono" id="stageLegend">
-        <span><i class="cam"></i>CAM</span>
-        <span><i class="stand"></i>STAND</span>
-        <span>DRAG ORBIT · WHEEL ZOOM</span>
+        <span>드래그로 회전 · 휠로 확대</span>
       </div>
     </div>
 
@@ -219,40 +233,28 @@
     </div>
   </section>
 
-  <!-- 오른쪽 1px 인스펙터 레일 -->
-  <aside class="rail">
-    <div class="rail-sec focus" id="focus">
-      <div class="idle"><b>▶ 시선 추적 시작</b>을 누르세요<br><small>여러 명이 동시에 서 있어도 각각 추적됩니다</small></div>
-    </div>
-
-    <div class="rail-sec">
-      <div class="sec-h">
-        <h3>실시간 관람객 (<span class="mono" id="activeCnt">0</span>명)</h3>
-        <button class="mini" id="resetBtn">초기화</button>
-      </div>
-      <div class="roster" id="roster"><span class="note">추적을 시작하면 관람객이 표시됩니다</span></div>
-    </div>
-
-    <div class="telemetry-strip">
-      <div class="tel"><small>현재 인원</small><b class="mono" id="kpiActive">0명</b></div>
-      <div class="tel"><small>누적 방문</small><b class="mono" id="kpiTotal">0명</b></div>
-      <div class="tel"><small>총 응시</small><b class="mono" id="kpiSec">0.0s</b></div>
-      <div class="tel"><small>1위 구역</small><b id="kpiTop">-</b></div>
-    </div>
-
-    <div class="rail-sec">
-      <div class="sec-h"><h3>포스터별 누적 시간</h3><span class="sub mono" id="liveInfo"></span></div>
+  <aside class="rail live-rail">
+    <section class="rail-sec visitors">
+      <div class="sec-h"><h3>관람객 <span id="activeCnt">0</span></h3><button id="resetBtn" class="mini">초기화</button></div>
+      <div class="roster" id="roster"></div>
+    </section>
+    <section class="rail-sec focus" id="focus"></section>
+    <section class="rail-sec">
+      <div class="sec-h"><h3>시선 이동</h3><span class="sub mono" id="pathInfo"></span></div>
+      <div class="path" id="path"></div>
+    </section>
+    <section class="rail-sec ranks">
+      <div class="sec-h"><h3>관심도 순위</h3><span class="sub">누적 응시 시간</span></div>
       <div id="bars"></div>
-    </div>
-
-    <div class="rail-sec">
-      <div class="sec-h"><h3>시선 이동 경로</h3><span class="sub mono" id="pathInfo"></span></div>
-      <div class="path" id="path"><span class="note">방문객이 본 순서가 쌓입니다</span></div>
-      <div class="flows" id="flows"></div>
-    </div>
+    </section>
+    <section class="telemetry-strip">
+      <div class="tel"><small>누적 방문</small><b class="mono" id="kpiTotal"></b></div>
+      <div class="tel"><small>총 응시</small><b class="mono" id="kpiSec"></b></div>
+    </section>
   </aside>
 </main>
 
+<div class="toast" id="toast" role="status" hidden></div>
 <!-- ═══════════════ 3. 정확도 검증 · 통계 ═══════════════ -->
 <main class="page report-page" id="page-report" hidden>
   <section class="report-hero">
@@ -260,25 +262,26 @@
     <div class="verify-panel">
       <div class="sec-h">
         <div>
-          <h2>실시간 시선 정확도 검증 · 다점 보정</h2>
-          <p class="note">실제로 특정 포스터를 3초간 바라보면서 적중률(%), 각도 오차(°), 흔들림(±°)을 직접 측정하고 보정할 수 있습니다.</p>
+          <h2>시선 정확도 검증</h2>
+          <p class="note">관람객을 선택하고 포스터 중앙을 3초간 바라보세요. 실제 면 안에 들어온 시선만 적중으로 셉니다.</p>
         </div>
         <div class="ctrl-grp">
-          <select id="verifyZoneSel"></select>
-          <button class="accent" id="calZoneBtn">이 구역 보고 보정(2초)</button>
-          <button class="primary" id="verifyBtn">정확도 측정(3초)</button>
+          <select id="verifyPerson" aria-label="검증할 관람객"></select>
+          <select id="verifyZoneSel" aria-label="검증할 포스터"></select>
+          <button class="accent" id="calZoneBtn">이곳으로 보정</button>
+          <button class="primary" id="verifyBtn">3초 측정</button>
           <button class="mini" id="calResetBtn">보정 초기화</button>
         </div>
       </div>
       <div class="verify-status" id="verifyResult">
-        <span class="note">‘2. 실시간 시선 추적’에서 카메라를 켠 뒤 위 버튼을 누르면 실시간 적중률과 오차가 여기에 기록됩니다.</span>
+        <span class="note">시선 지도에서 카메라를 켜면 개인 보정 전후를 같은 구간에서 비교할 수 있어요.</span>
       </div>
     </div>
 
     <div class="sec-h report-head">
       <div>
-        <h2>컴에듀니온 부스 시선 통계</h2>
-        <p class="note">관람객별 누적 응시 시간, 방문자 수, 시선 전환 동선을 확인하고 CSV로 저장합니다.</p>
+        <h2><span id="reportTitle">체험 리포트</span></h2>
+        <p class="note">구역별 통계는 CSV로, 개인별 동선과 검증 결과는 JSON으로 저장할 수 있어요.</p>
       </div>
       <div class="ctrl-grp">
         <button class="primary" id="csvBtn">CSV 저장</button>
@@ -288,6 +291,10 @@
 
     <div class="report-kpis" id="reportKpis"></div>
 
+    <section class="report-pane">
+      <div class="sec-h"><h3>관람객별 시선 동선</h3><span class="sub">최근 20명 · 가장 오래 본 곳</span></div>
+      <div id="reportJourneys"></div>
+    </section>
     <div class="report-grid">
       <div class="report-pane">
         <h3>포스터별 상세 지표</h3>

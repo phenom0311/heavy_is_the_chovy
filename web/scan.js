@@ -2,11 +2,18 @@
 import { BoothViewer3D } from './viewer3d.js';
 
 const $ = s => document.querySelector(s);
+$('.scan-side').hidden=true;
 let pick = 'camera', data = null, busy = false, dragBox = null;
-const scan3d = new BoothViewer3D($('#scanCloud'));
+let scan3d;
+const zoneNames = new Map();
 const steps = [...document.querySelectorAll('#steps li')];
 const stepTo = k => steps.forEach((li, i) => { li.classList.toggle('done', i < k); li.classList.toggle('on', i === k); });
-const status = s => { $('#scanStatus').textContent = s; };
+const status = s => {
+  $('#scanStatus').textContent=s;
+  let msg=$('#uploadMsg');
+  if(!msg){msg=document.createElement('div');msg.id='uploadMsg';$('#drop').append(msg);}
+  msg.textContent=s;
+};
 
 async function api(path, body, isForm) {
   const r = await fetch('/api/scan/' + path, isForm ? { method: 'POST', body } : {
@@ -41,7 +48,14 @@ function setView(v) {
   $('#scanCloud').hidden = !is3;
   $('#photoWrap').hidden = is3;
   $('#cloudCap').hidden = !is3;
-  if (is3) scan3d.resize();
+  if (is3 && data?.cloud) {
+    if(!scan3d) scan3d=new BoothViewer3D($('#scanCloud'));
+    scan3d.resize();
+    if(scan3d.raw !== data.cloud) {
+      scan3d.setRawCloud(data.cloud);
+      scan3d.raw=data.cloud;
+    }
+  }
   hint();
 }
 
@@ -68,20 +82,29 @@ function show(d) {
   data = { ...data, ...d };
   d = data;
   $('#drop').hidden = true;
+  $('.scan-side').hidden=false;
   $('#scanView').hidden = false;
   $('#scanImg').src = d.image;
   const zs = d.zones || [];
 
   $('#zoneList').innerHTML = !zs.length
-    ? '<p class="note">‘AI 포스터 자동 찾기’를 누르거나 사진에서 포스터를 클릭하세요.</p>'
+    ? '<p class="note">‘포스터 자동 찾기’를 누르거나 사진에서 포스터를 클릭하세요.</p>'
     : zs.map(z => `
       <div class="zrow">
         <span class="chip" style="background:${z.color}">${z.i + 1}</span>
-        <input data-i="${z.i}" value="${z.name}" placeholder="포스터 이름">
+        <input data-i="${z.i}" placeholder="포스터 이름" aria-label="포스터 ${z.i+1} 이름">
         <small>${Math.round(z.w)}×${Math.round(z.h)}cm</small>
         <button class="mini del-zone" data-i="${z.i}" title="삭제">×</button>
       </div>`).join('');
 
+  document.querySelectorAll('#zoneList input').forEach(el=>{
+    const z=zs[+el.dataset.i];
+    const key=JSON.stringify(z.box);
+    el.value=zoneNames.get(key) || z.name;
+    el.oninput=()=>zoneNames.set(key,el.value);
+  });
+  $('#saveBtn').disabled=!zs.length;
+  $('#autoPosterBtn').disabled=!d.camera;
   document.querySelectorAll('.del-zone').forEach(b => {
     b.onclick = async () => {
       if (busy) return;
@@ -106,9 +129,9 @@ function show(d) {
     };
   });
 
-  $('#scaleZoneSel').innerHTML = zs.length
-    ? zs.map(z => `<option value="${z.i}">${z.name} (${Math.round(z.w)}cm)</option>`).join('')
-    : '<option value="">구역 없음</option>';
+  $('#scaleZoneSel').replaceChildren(...(zs.length
+    ? zs.map(z => new Option((zoneNames.get(JSON.stringify(z.box)) || z.name)+' ('+Math.round(z.w)+'cm)',z.i))
+    : [new Option('구역 없음','')]));
 
   const k = stepK(d);
   stepTo(k);
@@ -116,7 +139,7 @@ function show(d) {
   $('#pickNote').textContent = !d.camera
     ? '1단계: 먼저 사진 속 웹캠(카메라) 위치를 클릭하세요.'
     : !zs.length
-      ? '2단계: ‘AI 포스터 자동 찾기’를 누르거나, 각 포스터를 한 번씩 클릭하세요.'
+      ? '2단계: ‘포스터 자동 찾기’를 누르거나, 각 포스터를 한 번씩 클릭하세요.'
       : `포스터 ${zs.length}개 지정됨 · 이름을 확인하고 아래 ‘저장’을 누르세요.`;
   hint();
 }
@@ -144,12 +167,12 @@ async function upload(files) {
   try {
     const d = await api('photo', fd, true);
     data = null;
-    pick = 'camera';
-    if (d.cloud) scan3d.setRawCloud(d.cloud);
+    zoneNames.clear();
+    setPick('camera');
     show(d);
     setView('photo');
     if (d.cloud) {
-      $('#cloudCap').innerHTML = `<b>${d.mode || 'MoGe-2'} 3D 복원</b><span>${(d.cloud.c.length / 3).toLocaleString()}개 점</span>`;
+      $('#cloudCap').innerHTML = `<b>${d.mode || 'MoGe-2'} 3D 복원</b><span>${d.cloud.mesh ? '사진을 입힌 깊이 메쉬' : (d.cloud.c.length / 3).toLocaleString()+'개 점'}</span>`;
     }
     status(d.msg || '3D 복원 완료');
   } catch (err) {
@@ -161,9 +184,11 @@ async function upload(files) {
 
 $('#photoIn').onchange = e => upload(e.target.files);
 $('#reuploadBtn').onclick = () => {
+  if (busy) return;
   data = null;
   $('#scanView').hidden = true;
   $('#drop').hidden = false;
+  $('.scan-side').hidden=true;
   $('#photoIn').value = '';
   stepTo(0);
 };
@@ -172,14 +197,16 @@ function imgCoords(e) {
   const img = $('#scanImg');
   const r = img.getBoundingClientRect();
   return [
-    Math.max(0, Math.min(data.w, (e.clientX - r.left) / r.width * data.w)),
-    Math.max(0, Math.min(data.h, (e.clientY - r.top) / r.height * data.h)),
+    Math.max(0, Math.min(data.w-1, (e.clientX - r.left) / r.width * data.w)),
+    Math.max(0, Math.min(data.h-1, (e.clientY - r.top) / r.height * data.h)),
   ];
 }
 
 function drawBoxPreview() {
   const cv = $('#boxCanvas'), img = $('#scanImg');
   const r = img.getBoundingClientRect();
+  cv.style.width = r.width+'px';
+  cv.style.height = r.height+'px';
   cv.width = r.width;
   cv.height = r.height;
   const ctx = cv.getContext('2d');
@@ -212,6 +239,11 @@ $('#scanImg').onpointermove = e => {
   drawBoxPreview();
 };
 
+$('#scanImg').onpointercancel = () => {
+  dragBox = null;
+  drawBoxPreview();
+};
+
 $('#scanImg').onpointerup = async e => {
   if (!data || busy) return;
   const [x, y] = imgCoords(e);
@@ -236,14 +268,14 @@ $('#scanImg').onpointerup = async e => {
   $('#scanView').classList.remove('working');
 };
 
-$('#autoPosterBtn').onclick = async () => {
+async function autoPosters(fast) {
   if (!data || busy) return;
   if (!data.camera) { status('먼저 사진에서 카메라 위치를 한 번 클릭하세요.'); return; }
   busy = true;
   $('#scanView').classList.add('working');
   status('AI가 포스터를 자동 탐지 중…');
   try {
-    const d = await api('auto_posters', {});
+    const d = await api('auto_posters?fast='+fast, {});
     show(d);
     status(d.msg || '포스터 자동 탐지 완료');
   } catch (err) { status(err.message); }
@@ -251,6 +283,8 @@ $('#autoPosterBtn').onclick = async () => {
   $('#scanView').classList.remove('working');
 };
 
+$('#autoPosterBtn').onclick=()=>autoPosters(true);
+$('#deepScan').onclick=()=>autoPosters(false);
 $('#undoBtn').onclick = async () => {
   if (!data || busy) return;
   busy = true;
@@ -267,15 +301,15 @@ $('#scaleBtn').onclick = async () => {
   busy = true;
   try {
     const d = await api('scale', { index, real_cm });
-    if (d.cloud) scan3d.setRawCloud(d.cloud);
     show(d);
+    if (!$('#scanCloud').hidden) setView('3d');
     status(d.msg);
   } catch (err) { status(err.message); }
   busy = false;
 };
 
 $('#saveBtn').onclick = async () => {
-  if (!data) return;
+  if (!data || busy) return;
   const names = (data.zones || []).map(z => z.name);
   document.querySelectorAll('#zoneList input').forEach(inp => {
     const i = +inp.dataset.i;

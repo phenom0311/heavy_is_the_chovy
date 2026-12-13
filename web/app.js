@@ -1,7 +1,16 @@
 // EyeView (아이뷰) — 실시간 3D 다인원 시선 추적 · 정확도 검증 · 전시 통계
 import { BoothViewer3D } from './viewer3d.js';
 
+import { artwork } from './exhibit.js';
+import { preview } from './demo.js';
 const $ = s => document.querySelector(s);
+const escape = s => String(s ?? '').replace(/[&<>"']/g, x=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[x]));
+const post = async (endpoint,body={}) => {
+  const res = await fetch('/api/gaze/'+endpoint,{method:'POST',headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
+  const data = await res.json();
+  if(!res.ok) throw new Error(data.detail || '요청에 실패했어요.');
+  return data;
+};
 const PAL = ['#4c8dff', '#3fcf8e', '#ff7ab6', '#f5b041', '#a58bff', '#3fd0d8', '#ff7a6b', '#e7c94a'];
 const R2D = 180 / Math.PI, D2R = Math.PI / 180;
 
@@ -30,7 +39,7 @@ const state = {
   },
   videoData: null,
   videoFile: null,
-  simMulti: false,
+  simMulti: false, preview: null, lastResult: null, busy: false, journeys: new Map(),
 };
 
 window.eyeview = state;
@@ -43,11 +52,20 @@ const toast = (msg, ms = 2800) => {
   toast._t = setTimeout(() => { t.hidden = true; }, ms);
 };
 
+function setBusy(value) {
+  state.busy=value;
+  document.querySelectorAll('#sceneSel,#runBtn,#srcSeg button,#videoSel,#probeBtn').forEach(el=>el.disabled=value);
+}
+function remember(people) {
+  for(const p of people) if(p.visible!==false){
+    state.journeys.set(p.id,{id:p.id,seq:[...p.seq],dwell:{...p.dwell}});
+  }
+}
 const products = () => (state.scene?.zones || []).filter(z => !z.cam && z.name !== '카메라');
 const zoneByName = n => (state.scene?.zones || []).find(z => z.name === n);
 const chip = n => {
   const z = zoneByName(n);
-  return `<span class="chip" style="background:${z?.color || '#5a687d'}">${n}</span>`;
+  return `<span class="chip" style="background:${z?.color || '#5a687d'}">${escape(n)}</span>`;
 };
 
 /* ───────── 설정 팝오버 ───────── */
@@ -55,6 +73,7 @@ $('#gearBtn').onclick = e => {
   e.stopPropagation();
   $('#gearPop').hidden = !$('#gearPop').hidden;
 };
+document.addEventListener('keydown',e=>{ if(e.key==='Escape') $('#gearPop').hidden=true; });
 $('#gearPop').onclick = e => e.stopPropagation();
 document.addEventListener('click', () => { $('#gearPop').hidden = true; });
 
@@ -63,6 +82,7 @@ async function loadSystem() {
   try {
     const sys = await fetch('/api/system').then(r => r.json());
     const pill = $('#sysPill');
+    $('#preciseChk').checked = sys.cuda;
     if (sys.cuda) {
       pill.textContent = `${sys.gpu_name || 'CUDA GPU'} · ON`;
       pill.classList.remove('cpu');
@@ -75,8 +95,31 @@ async function loadSystem() {
   }
 }
 
+const fieldsOfView = new Map();
+const selectedCams = () => ($('#camSel').value || '0').split(',').map(Number);
+function showFieldsOfView() {
+  const group = $('#fovGroup');
+  group.replaceChildren('수평 화각');
+  for (const id of selectedCams()) {
+    const field = document.createElement('input');
+    field.type = 'number';
+    field.min = 25;
+    field.max = 140;
+    field.value = fieldsOfView.get(id) || 70;
+    field.setAttribute('aria-label', 'CAM '+id+' 수평 화각');
+    field.onchange = () => {
+      field.value = field.value && field.validity.valid ? field.value : 70;
+      fieldsOfView.set(id, +field.value);
+    };
+    group.append(field, '°');
+  }
+}
+$('#camSel').onchange = showFieldsOfView;
+showFieldsOfView();
+
 async function probeCameras() {
   const sel = $('#camSel');
+  const prior = sel.value;
   sel.innerHTML = '<option value="0">탐색 중…</option>';
   try {
     const { cameras } = await fetch('/api/cameras').then(r => r.json());
@@ -87,9 +130,12 @@ async function probeCameras() {
     let html = cameras.map(c => `<option value="${c.id}">CAM ${c.id} (${c.w}×${c.h})</option>`).join('');
     if (cameras.length >= 2) {
       const all = cameras.slice(0, 2).map(c => c.id).join(',');
-      html = `<option value="${all}">다중 (${cameras.slice(0, 2).map(c => 'CAM' + c.id).join('+')})</option>` + html;
+      html += `<option value="${all}">다중 (${cameras.slice(0, 2).map(c => 'CAM' + c.id).join('+')})</option>`;
     }
     sel.innerHTML = html;
+    if([...sel.options].some(o=>o.value===prior)) sel.value=prior;
+    if(cameras.length===1) toast('카메라 1대를 찾았어요.');
+    else toast('사용할 카메라를 선택하세요.');
   } catch {
     sel.innerHTML = '<option value="0">카메라 0 (기본)</option>';
   }
@@ -97,7 +143,7 @@ async function probeCameras() {
 
 async function loadScenes() {
   const list = await fetch('/api/scenes', { cache: 'no-store' }).then(r => r.ok ? r.json() : []).catch(() => []);
-  $('#sceneSel').innerHTML = list.map(s => `<option value="${s.file}">${s.title}</option>`).join('')
+  $('#sceneSel').innerHTML = list.map(s => `<option value="${escape(s.file)}">${escape(s.title)}</option>`).join('')
     || '<option value="">장면 없음</option>';
   return list;
 }
@@ -107,39 +153,71 @@ async function loadSamples() {
 }
 
 function renderSamples() {
-  const mine = state.samples.filter(v => !v.scene || v.scene === state.file);
-  $('#videoSel').innerHTML = mine.map(v => `<option value="${v.file}">${v.title}</option>`).join('')
+  const mine = [...state.samples].sort((a,b)=>Number(b.scene===state.file)-Number(a.scene===state.file));
+  $('#videoSel').innerHTML = mine.map(v => `<option value="${escape(v.file)}">${escape(v.title)}</option>`).join('')
     + '<option value="__file">내 PC 영상 선택…</option>';
   state.videoFile = null;
 }
 
 async function useScene(file) {
   if (!file) return;
+  await stopAll();
   const s = await fetch('/scenes/' + file, { cache: 'no-store' }).then(r => r.json());
   let ci = 0;
   (s.zones || []).forEach(z => {
-    z.cam = z.name === '카메라';
+    z.cam = z.name === '카메라' || /^CAM/i.test(z.name);
+    if (z.art && file==='gallery.json') z.img = artwork(z,ci);
+    if (z.img && !/^data:image\/(png|jpeg|webp);base64,/i.test(z.img)) z.img = null;
+    if(!/^#[\da-f]{6}$/i.test(z.color)) z.color=null;
     if (!z.color) z.color = z.cam ? '#8592a6' : PAL[ci++ % PAL.length];
     else if (!z.cam) ci++;
   });
   state.scene = s;
+  state.verifyHistory = [];
+  $('#pitchSlider').value = s.cams?.[0]?.pitch || 0;
+  $('#pitchVal').textContent=$('#pitchSlider').value+'°';
+  $('#verifyResult').textContent='카메라를 켠 뒤 한 사람을 선택해 주세요.';
   state.file = file;
   viewer.setScene(s);
   renderSamples();
 
   const ps = products();
-  const opts = ps.map(z => `<option value="${z.name}">${z.name}</option>`).join('');
+  const opts = ps.map(z => `<option value="${escape(z.name)}">${escape(z.name)}</option>`).join('');
   $('#simTarget').innerHTML = opts;
   $('#verifyZoneSel').innerHTML = opts;
   resetLocalStats();
 
-  await fetch('/api/gaze/scene', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ file, tol: +$('#tolSlider').value }),
-  }).catch(() => {});
-
   if (state.src === 'sim') updateSim();
+  if (state.src === 'server_cam') startPreview();
+  $('#stageTitle').textContent=s.title;
+}
+
+function startPreview(){
+  if(!state.scene) return;
+  state.preview=preview(products());
+  state.selectedId=null;
+  $('#modeLabel').classList.remove('live');
+  $('#modeLabel').textContent='시연 중';
+  $('#stageNote').textContent='예시 데이터 · 카메라를 켜면 내 시선이 나타나요';
+  $('#stageTitle').textContent=state.scene.title;
+  $('#lensBtn').hidden=$('#quickVerifyBtn').hidden=true;
+}
+setInterval(()=>{
+  if(!state.preview || document.hidden) return;
+  const d=state.preview(performance.now());
+  if(d) {
+    state.liveState=d;
+    remember(d.people);
+    viewer.updateLive(d.people,d.heatmap);
+    renderDashboard();
+  }
+},100);
+
+function syncMode(label,note) {
+  $('#modeLabel').textContent=label;
+  $('#stageNote').textContent=note;
+  $('#stageTitle').textContent=state.scene?.title || '시선 지도';
+  $('#modeLabel').classList.toggle('live',state.running);
 }
 
 function resetLocalStats() {
@@ -159,15 +237,27 @@ function resetLocalStats() {
     fps: 0,
   };
   state.selectedId = null;
+  state.journeys.clear();
+  viewer.updateLive([],[]);
   renderDashboard();
 }
 
 $('#sceneSel').onchange = e => useScene(e.target.value);
-$('#probeBtn').onclick = probeCameras;
+$('#probeBtn').onclick = async ()=>{
+  if(state.running) return toast('카메라를 탐색하려면 측정을 먼저 종료하세요.');
+  setBusy(true);
+  try { await probeCameras(); }
+  finally { showFieldsOfView(); setBusy(false); }
+};
+window.addEventListener('pagehide',()=>{
+  if(state.running) navigator.sendBeacon('/api/gaze/stop');
+});
 
 /* ───────── 소스 전환 ───────── */
-function setSource(src) {
-  stopAll();
+async function setSource(src) {
+  if(state.busy || (src===state.src && state.scene)) return;
+  await stopAll();
+  resetLocalStats();
   state.src = src;
   document.querySelectorAll('#srcSeg button').forEach(b => b.classList.toggle('on', b.dataset.src === src));
   $('#videoGroup').hidden = src !== 'video';
@@ -178,7 +268,9 @@ function setSource(src) {
   $('#tlPh').hidden = src !== 'video';
   $('#tlCard').hidden = src !== 'video' && $('#alertStrip').hidden;
   $('#runBtn').hidden = src === 'sim';
-  $('#runBtn').textContent = src === 'video' ? '영상 분석' : '▶ 시선 추적 시작';
+  $('#runBtn').textContent = src === 'video' ? '영상 분석' : '카메라 시작';
+  syncMode(src==='video'?'녹화 영상':'직접 조작',src==='video'?'영상을 선택하고 분석을 눌러 주세요.':'위치와 각도를 바꿔 판정을 확인하세요.');
+  if(src==='server_cam') startPreview();
 
   if (src === 'sim') {
     $('#pip').classList.add('empty');
@@ -214,22 +306,29 @@ function openWS() {
   if (state.ws && state.ws.readyState <= 1) return state.ws;
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   const ws = new WebSocket(`${proto}//${location.host}/ws/gaze`);
-  ws.onmessage = ev => applyLivePayload(JSON.parse(ev.data));
-  ws.onclose = () => { if (state.ws === ws) state.ws = null; };
+  ws.onmessage = ev => { if(ws === state.ws && state.running) applyLivePayload(JSON.parse(ev.data)); };
+  ws.onclose = () => {
+    if(state.ws!==ws) return;
+    state.ws=null;
+    if(state.running) {
+      syncMode('재연결 중','서버 연결을 확인하고 있어요.');
+      setTimeout(()=> { if(state.running) openWS(); },1200);
+    }
+  };
   state.ws = ws;
   return ws;
 }
 
 function applyLivePayload(d) {
-  if (d.calib_msg) toast(d.calib_msg, 3400);
-  if (d.verify_result) {
-    const v = d.verify_result;
-    toast(v.msg, 4500);
-    if (v.ok) {
-      state.verifyHistory.unshift(v);
-      renderVerifyBox(v);
-    }
+  if (d.result_id && d.result_id!==state.lastResult) {
+    state.lastResult=d.result_id;
+    finishCue(true);
+    const v=d.verify_result;
+    toast(d.calib_msg || v?.msg,3800);
+    if(v?.ok) { state.verifyHistory.unshift(v); renderVerifyBox(v); }
+    else $('#verifyResult').textContent=d.calib_msg || v?.msg;
   }
+  syncMode('실시간',d.active_count ? '관람객 번호를 누르면 시선 이동을 볼 수 있어요.' : '카메라 앞에서 포스터를 바라보세요.');
   if (d.preview) {
     $('#pip').classList.remove('empty');
     $('#livePreview').hidden = false;
@@ -238,14 +337,20 @@ function applyLivePayload(d) {
     $('#livePreview').src = d.preview;
     $('#pipBadge').textContent = `LIVE · ${d.fps || 0} FPS`;
   }
-  state.liveState = { ...state.liveState, ...d };
+  const {preview: frame, ...stats} = d;
+  state.liveState = stats;
+  remember(stats.people||[]);
   viewer.updateLive(d.people || [], d.heatmap || []);
   renderDashboard();
 }
 
 async function startServerCam() {
-  if (state.running) { stopAll(); return; }
-  const cams = ($('#camSel').value || '0').split(',').map(Number);
+  if (state.running) { await stopAll(); syncMode('측정 종료','리포트에서 이번 체험을 확인하세요.'); return; }
+  setBusy(true);
+  state.preview=null;
+  resetLocalStats();
+  syncMode('준비 중','카메라와 모델을 준비하고 있어요.');
+  const cams = selectedCams();
   $('#runBtn').disabled = true;
   $('#runBtn').textContent = '카메라 여는 중…';
   try {
@@ -254,7 +359,11 @@ async function startServerCam() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         cams,
+        hfovs: cams.map(id => fieldsOfView.get(id) || 70),
         scene: state.file,
+        pitch: +$('#pitchSlider').value,
+        precise: $('#preciseChk').checked,
+        stabilize: $('#stableChk').checked,
         tol: +$('#tolSlider').value,
         privacy_blur: $('#blurChk').checked,
         flips: cams.map(() => ({ x: $('#flipChk').checked, y: false })),
@@ -263,13 +372,18 @@ async function startServerCam() {
     const j = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(j.detail || '카메라 시작 실패');
     state.running = true;
-    $('#runBtn').textContent = '■ 추적 중지';
+    $('#runBtn').textContent = '측정 종료';
+    $('#lensBtn').hidden=$('#quickVerifyBtn').hidden=false;
+    state.verifyHistory=[];
+    $('#verifyResult').textContent='검증할 사람과 포스터를 선택하세요.';
     openWS();
-    toast('실시간 다인원 추적 시작 — 안정화를 위해 🎯 3초 시선 맞추기를 권장합니다');
+    toast('관람객 번호를 선택하고 렌즈 보정으로 시작하세요.');
   } catch (err) {
     toast(err.message, 3600);
-    $('#runBtn').textContent = '▶ 시선 추적 시작';
+    $('#runBtn').textContent = '카메라 시작';
+    startPreview();
   }
+  setBusy(false);
   $('#runBtn').disabled = false;
 }
 
@@ -277,7 +391,16 @@ async function startServerCam() {
 async function analyzeVideo() {
   const val = $('#videoSel').value;
   if (!val) return;
-  stopAll();
+  const chosen=state.samples.find(s=>s.file===val);
+  if(val==='__file'){ $('#videoSel').onchange({target:$('#videoSel')}); return; }
+  await stopAll();
+  if(chosen?.scene && chosen.scene!==state.file){
+    $('#sceneSel').value=chosen.scene;
+    await useScene(chosen.scene);
+    $('#videoSel').value=val;
+    syncMode('녹화 영상','영상의 촬영 공간으로 전환했어요.');
+  }
+  setBusy(true);
   const fd = new FormData();
   fd.append('scene_file', state.file || '');
   fd.append('tol', String($('#tolSlider').value));
@@ -302,6 +425,11 @@ async function analyzeVideo() {
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.detail || '영상 분석 실패');
     state.videoData = data;
+    state.journeys.clear();
+    for(const f of data.frames) remember(f.people);
+    state._lastVidT=null;
+    state._heat=[];
+    for(const f of data.frames) for(const h of f.heat||[]) state._heat.push(h);
     $('#prog i').style.width = '100%';
     $('#prog b').textContent = '완료';
 
@@ -321,6 +449,7 @@ async function analyzeVideo() {
     toast(err.message, 3600);
   }
   setTimeout(() => { $('#prog').hidden = true; }, 700);
+  setBusy(false);
   $('#runBtn').disabled = false;
 }
 
@@ -339,7 +468,7 @@ function drawTimeline(data) {
   });
   tl.innerHTML = segs.filter(g => g.z).map(g => {
     const z = zoneByName(g.z);
-    return `<i style="left:${g.a / D * 100}%;width:${(g.b - g.a) / D * 100}%;background:${z?.color || '#4c8dff'}">${(g.b - g.a) / D > .06 ? `<em>${g.z}</em>` : ''}</i>`;
+    return `<i style="left:${g.a / D * 100}%;width:${(g.b - g.a) / D * 100}%;background:${z?.color || '#4c8dff'}">${(g.b - g.a) / D > .06 ? `<em>${escape(g.z)}</em>` : ''}</i>`;
   }).join('');
 }
 
@@ -370,14 +499,14 @@ function videoTick() {
       state.liveState = {
         ...state.liveState,
         people: best.people || [],
-        active_count: (best.people || []).length,
+        active_count: best.active_count ?? best.people.length,
         total_visitors: sum.total_visitors || (best.people || []).length,
         totals: best.totals || sum.totals || {},
         unique_counts: sum.unique_counts || {},
         fixations: sum.fixations || {},
         transitions: sum.transitions || [],
       };
-      viewer.updateLive(best.people || [], []);
+      viewer.updateLive(best.people || [], state._heat.filter(h=>h.t<=t).slice(-300));
       renderDashboard();
     }
   }
@@ -443,7 +572,7 @@ function updateSim() {
       yaw: syaw,
       pitch: spitch,
       ray: r,
-      hit_cm: hit.pt ? hit.pt.map(v => Math.round(v * 10) / 10) : null,
+      hit_cm: hit.zone && hit.pt ? hit.pt.map(v => Math.round(v * 10) / 10) : null,
       ang_err: Math.round(hit.ang * 10) / 10,
       looking_at: hit.zone?.name || null,
       cur_sec: sec,
@@ -451,7 +580,7 @@ function updateSim() {
       seq: hit.zone ? [hit.zone.name] : [],
       best_cam: 'SIM',
       gaze_state: 'FIXATION',
-      jitter_deg: 0.2,
+      visible:true,
     };
   };
 
@@ -503,21 +632,40 @@ $('#simDemoBtn').onclick = () => {
 };
 
 /* ───────── 공통 제어 · 보정 · 검증 ───────── */
-function stopAll() {
+async function stopAll() {
+  const wasRunning=state.running;
   state.running = false;
-  if (state.ws) { state.ws.close(); state.ws = null; }
-  fetch('/api/gaze/stop', { method: 'POST' }).catch(() => {});
+  state.preview=null;
+  state.videoData=null;
+  finishCue();
+  if(state.ws) {state.ws.close(); state.ws=null;}
   $('#vid').pause();
+  if($('#vid').src.startsWith('blob:')) URL.revokeObjectURL($('#vid').src);
+  $('#vid').removeAttribute('src');
+  $('#livePreview').removeAttribute('src');
   $('#pip').classList.add('empty');
-  if (state.src !== 'video') $('#runBtn').textContent = '▶ 시선 추적 시작';
+  $('#lensBtn').hidden=$('#quickVerifyBtn').hidden=true;
+  if(state.src==='server_cam') $('#runBtn').textContent='카메라 시작';
+  if(wasRunning){
+    setBusy(true);
+    try {await post('stop');} catch {toast('카메라 종료를 확인하지 못했어요. 서버 연결을 확인하세요.');}
+    finally {setBusy(false);}
+  }
 }
 
 $('#runBtn').onclick = () => state.src === 'video' ? analyzeVideo() : startServerCam();
 
 $('#resetBtn').onclick = async () => {
-  await fetch('/api/gaze/reset', { method: 'POST' }).catch(() => {});
+  if (state.running) await post('reset');
+  finishCue();
+  state.verifyHistory=[];
+  $('#verifyResult').textContent='새 측정을 시작하세요.';
+  if (state.preview) startPreview();
+  if (state.src==='video') { $('#vid').currentTime=0; state._lastVidT=null; }
   resetLocalStats();
-  toast('통계를 초기화했습니다');
+  if(state.src==='sim') updateSim();
+  if(state.videoData) for(const f of state.videoData.frames) remember(f.people);
+  toast(state.videoData?'처음부터 재생해요.':'통계를 초기화했습니다');
 };
 
 $('#tolSlider').oninput = () => {
@@ -533,49 +681,82 @@ $('#tolSlider').oninput = () => {
 $('#blurChk').onchange = () => fetch('/api/gaze/config', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ privacy_blur: $('#blurChk').checked }) }).catch(() => {});
 $('#flipChk').onchange = () => fetch('/api/gaze/config', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ flip_x: $('#flipChk').checked }) }).catch(() => {});
 
-$('#lensBtn').onclick = async () => {
-  if (!state.running) { toast('먼저 ▶ 시선 추적 시작을 눌러 카메라를 켜세요.'); return; }
-  await fetch('/api/gaze/calibrate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ kind: 'lens', duration: 2.0 }) });
-  toast('지금 정면 카메라 렌즈를 2초간 똑바로 바라보세요…', 2600);
-};
+let audio, cueTimer;
+function beep(hz) {
+  if (!audio || audio.state !== 'running' || !$('#toneChk').checked) return;
+  const t = audio.currentTime;
+  const osc = audio.createOscillator(), volume = audio.createGain();
+  osc.frequency.value = hz;
+  volume.gain.setValueAtTime(0,t);
+  volume.gain.linearRampToValueAtTime(.12,t+.012);
+  volume.gain.exponentialRampToValueAtTime(.0001,t+.24);
+  osc.connect(volume).connect(audio.destination);
+  osc.start(t);
+  osc.stop(t+.25);
+}
+function finishCue(done=false) {
+  clearTimeout(cueTimer);
+  clearInterval(state.countdown);
+  if(done) beep(480);
+}
 
-$('#quickVerifyBtn').onclick = async () => {
-  if (!state.running) { toast('먼저 ▶ 시선 추적 시작을 눌러 카메라를 켜세요.'); return; }
-  const t = products()[0]?.name;
-  if (!t) return;
-  await fetch('/api/gaze/verify', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ target: t, duration: 3.0 }) });
-  toast(`지금 '${t}' 구역을 3초간 바라보세요… (정확도 측정 중)`, 3400);
+async function measure(kind){
+  if(!state.running) return toast('시선 지도에서 카메라를 켜 주세요.');
+  const target=$('#verifyZoneSel').value;
+  const person=+$('#verifyPerson').value;
+  const duration=kind==='verify'?3:2;
+  if(kind!=='reset' && !person) return toast('측정할 관람객이 보이지 않아요.');
+  if(kind!=='reset' && $('#toneChk').checked && window.AudioContext){
+    try {
+      audio ??= new AudioContext();
+      await audio.resume();
+    } catch { toast('안내음이 꺼져 있어요. 화면 안내를 따라 주세요.'); }
+  }
+  try {
+    await post(kind==='verify'?'verify':'calibrate',{target,person,kind,duration});
+    finishCue();
+    if(kind==='reset'){
+      $('#verifyResult').textContent='개인 보정값을 지웠어요.';
+      toast('개인 보정값을 지웠어요.');
+      return;
+    }
+    beep(700);
+    cueTimer = setTimeout(()=>beep(1020),800);
+    const end=performance.now()+duration*1000+800;
+    const display=()=>{
+      const left=Math.max(0,(end-performance.now())/1000);
+      const aim=kind==='lens'?'카메라 렌즈를':target+' 중앙을';
+      const text='#'+person+' · '+aim+' 바라보세요  '+(left>duration?'준비':left.toFixed(1)+'초');
+      $('#verifyResult').textContent=text;
+      toast(text,850);
+      if(!left) clearInterval(state.countdown);
+    };
+    display(); state.countdown=setInterval(display,100);
+  } catch(e){toast(e.message);}
+}
+$('#lensBtn').onclick=()=>measure('lens');
+$('#quickVerifyBtn').onclick=()=>document.querySelector('[data-page="report"]').click();
+$('#calZoneBtn').onclick=()=>measure('zone');
+$('#verifyBtn').onclick=()=>measure('verify');
+$('#calResetBtn').onclick=()=>measure('reset');
+$('#pitchSlider').oninput=e=>{ $('#pitchVal').textContent=e.target.value+'°'; };
+$('#pitchSlider').onchange=e=>{
+  if(state.running) post('config',{pitch:+e.target.value}).then(()=>{
+    finishCue();
+    $('#verifyResult').textContent='기울기 변경 · 다시 렌즈를 보정하세요.';
+    toast($('#verifyResult').textContent);
+  }).catch(e=>toast(e.message));
 };
-
-$('#calZoneBtn').onclick = async () => {
-  if (!state.running) { toast('2번 탭에서 먼저 카메라를 켜세요.'); return; }
-  const target = $('#verifyZoneSel').value;
-  await fetch('/api/gaze/calibrate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ kind: 'zone', target, duration: 2.0 }) });
-  toast(`지금 '${target}' 구역을 2초간 바라보세요…`, 2600);
+$('#verifyPerson').onchange=e=>{state.selectedId=+e.target.value;};
+$('#fullBtn').onclick=async()=>{
+  if(document.fullscreenElement) await document.exitFullscreen();
+  else await document.documentElement.requestFullscreen().catch(()=>toast('F11로 전체 화면을 열어 주세요.'));
 };
-
-$('#verifyBtn').onclick = async () => {
-  if (!state.running) { toast('2번 탭에서 먼저 카메라를 켜세요.'); return; }
-  const target = $('#verifyZoneSel').value;
-  await fetch('/api/gaze/verify', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ target, duration: 3.0 }) });
-  $('#verifyResult').innerHTML = `<span class="mono">측정 중: '${target}' 구역을 3초간 바라보세요…</span>`;
-};
-
-$('#calResetBtn').onclick = async () => {
-  await fetch('/api/gaze/calibrate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ kind: 'reset' }) });
-  toast('보정값을 기본값으로 되돌렸습니다.');
-};
-
 function renderVerifyBox(latest) {
-  const histHtml = state.verifyHistory.slice(0, 4).map(v =>
-    `<span class="flow-tag">${v.target}: 적중 ${v.hit_rate}% · 오차 ${v.mean_err}° · 흔들림 ±${v.jitter_deg}°</span>`
-  ).join('');
-  $('#verifyResult').innerHTML = `
-    <div class="verify-metric">대상 <b>${latest.target}</b></div>
-    <div class="verify-metric">적중률 <b>${latest.hit_rate}%</b></div>
-    <div class="verify-metric">평균 오차 <b>${latest.mean_err}°</b></div>
-    <div class="verify-metric">흔들림 <b>±${latest.jitter_deg}°</b></div>
-    <div class="flows" style="width:100%">${histHtml}</div>`;
+  const pair=(label,key,suffix)=>'<div class="verify-metric">'+label+'<b>'+latest.before[key]+suffix+' → '+latest[key]+suffix+'</b></div>';
+  $('#verifyResult').innerHTML='<strong>#'+latest.person+' · '+escape(latest.target)+'<br>개인 보정 전 → 후</strong>'+
+    pair('적중률','hit_rate','%')+pair('중심 평균 오차','mean_err','°')+pair('지터 RMS','jitter_deg','°')+
+    '<span class="note">유효 표본 '+latest.n+' / '+latest.frames+' 프레임</span>';
 }
 
 // 3D 뷰 컨트롤
@@ -586,95 +767,65 @@ document.querySelectorAll('.view-tools button[data-preset]').forEach(b => {
     viewer.setPreset(b.dataset.preset);
   };
 });
-$('#rotBtn').onclick = () => {
+$('#spin').onclick = () => {
   viewer.autoRotate = !viewer.autoRotate;
-  $('#rotBtn').classList.toggle('on', viewer.autoRotate);
+  $('#spin').classList.toggle('on', viewer.autoRotate);
 };
 $('#cloudChk').onchange = e => viewer.setCloudVisible(e.target.checked);
 $('#heatChk').onchange = e => viewer.setHeatmapVisible(e.target.checked);
 
 /* ───────── 대시보드 렌더링 ───────── */
 function renderDashboard() {
-  const st = state.liveState;
-  const ppl = st.people || [];
-  $('#activeCnt').textContent = String(ppl.length);
-
-  if (!ppl.length) {
-    $('#roster').innerHTML = '<span class="note">추적을 시작하면 관람객이 표시됩니다</span>';
-    state.selectedId = null;
-  } else {
-    if (!ppl.some(p => p.id === state.selectedId)) state.selectedId = ppl[0].id;
-    $('#roster').innerHTML = ppl.map(p => {
-      const z = p.looking_at ? zoneByName(p.looking_at) : null;
-      const col = z?.color || '#8592a6';
-      return `<button class="vpill ${p.id === state.selectedId ? 'on' : ''}" data-vid="${p.id}">
-        <i style="background:${col}"></i>
-        <b>#${p.id}</b>
-        <span>${p.looking_at || `${Math.round(p.pos_cm[2])}cm`}</span>
-      </button>`;
-    }).join('');
-    document.querySelectorAll('.vpill[data-vid]').forEach(b => {
-      b.onclick = () => { state.selectedId = +b.dataset.vid; renderDashboard(); };
-    });
+  const st=state.liveState;
+  const ppl=(st.people||[]).filter(p=>p.visible!==false);
+  $('#activeCnt').textContent = ppl.length+'명';
+  if(!ppl.some(p=>p.id===state.selectedId)) state.selectedId=ppl[0]?.id??null;
+  const sp=ppl.find(p=>p.id===state.selectedId);
+  const items=ppl.map(p=>'<button class="person '+(p.id===state.selectedId?'on':'')+'" data-vid="'+p.id+
+    '" style="--person:'+(zoneByName(p.looking_at)?.color||'#abbac0')+'">#'+String(p.id).padStart(2,'0')+'</button>').join('');
+  const roster=items || '<span class="note">감지된 관람객이 없어요.</span>';
+  if($('#roster').dataset.signature!==roster) {
+    $('#roster').innerHTML=roster; $('#roster').dataset.signature=roster;
   }
-
-  const sp = ppl.find(p => p.id === state.selectedId) || ppl[0] || null;
-  const focusEl = $('#focus');
-  const z = sp?.looking_at ? zoneByName(sp.looking_at) : null;
-  focusEl.style.setProperty('--zc', z ? z.color : 'var(--line)');
-  focusEl.classList.toggle('on', !!z);
-
-  if (!state.scene) {
-    focusEl.innerHTML = '<div class="idle"><b>1. 부스 만들기</b>에서 부스를 먼저 생성하세요</div>';
-  } else if (!sp) {
-    focusEl.innerHTML = '<div class="idle"><b>▶ 시선 추적 시작</b>을 누르세요<br><small>여러 명이 동시에 서 있어도 각각 추적됩니다</small></div>';
-  } else if (!z) {
-    const dist = Math.round(Math.hypot(...sp.pos_cm));
-    focusEl.innerHTML = `<div class="idle">방문객 #${sp.id} · 구역 밖 응시<br><small>거리 ${dist}cm · 흔들림 ±${sp.jitter_deg ?? 0}° · 가장 가까운 구역까지 ${sp.ang_err ?? '-'}°</small></div>`;
-  } else {
-    const dist = Math.round(Math.hypot(...sp.pos_cm));
-    const cum = (st.totals?.[z.name] || 0).toFixed(1);
-    focusEl.innerHTML = `
-      <div class="who"><span>방문객 #${sp.id} 지금 보는 곳</span><span class="mono">흔들림 ±${sp.jitter_deg ?? 0}°</span></div>
-      <div class="zn" style="color:${z.color}">${z.name}</div>
-      ${z.img ? `<img src="${z.img}" alt="${z.name}">` : ''}
-      <div class="sec">거리 ${dist}cm · 오차 ${sp.ang_err ?? 0}° · <b>${(sp.cur_sec || 0).toFixed(1)}초째</b> (누적 ${cum}초)</div>`;
+  const select=$('#verifyPerson');
+  const ids=state.running ? ppl.map(p=>p.id).join(',') : '';
+  if(select.dataset.ids!==ids){
+    select.dataset.ids=ids;
+    select.replaceChildren(...(ids ? ppl.map(p=>new Option('관람객 #'+p.id,p.id)) : [new Option('카메라 대기','')]));
   }
-
-  const totMap = st.totals || {};
-  const ps = products();
-  const sumSec = ps.reduce((a, q) => a + (totMap[q.name] || 0), 0);
-  const topZone = ps.reduce((best, q) => (totMap[q.name] || 0) > (totMap[best?.name] || 0) ? q : best, null);
-  $('#kpiActive').textContent = `${ppl.length}명`;
-  $('#kpiTotal').textContent = `${st.total_visitors || ppl.length}명`;
-  $('#kpiSec').textContent = `${sumSec.toFixed(1)}s`;
-  $('#kpiTop').textContent = topZone && (totMap[topZone.name] || 0) > 0 ? topZone.name : '-';
-  $('#liveInfo').textContent = sp ? `#${sp.id} 거리 ${Math.round(Math.hypot(...sp.pos_cm))}cm` : '';
-
-  const mx = Math.max(1, ...ps.map(q => totMap[q.name] || 0));
-  $('#bars').innerHTML = [...ps]
-    .sort((a, b) => (totMap[b.name] || 0) - (totMap[a.name] || 0))
-    .map(q => {
-      const sec = totMap[q.name] || 0;
-      const pct = sumSec > 0 ? Math.round(sec / sumSec * 100) : 0;
-      return `<div class="bar">
-        <span class="zname" title="${q.name}"><i style="background:${q.color}"></i>${q.name}</span>
-        <span class="track"><b style="width:${sec / mx * 100}%;background:${q.color}"></b></span>
-        <em>${sec.toFixed(1)}s (${pct}%)</em>
-      </div>`;
-    }).join('');
-
-  const seq = sp?.seq || [];
-  $('#path').innerHTML = seq.length
-    ? seq.map((n, i) => (i ? '<span class="arr">→</span>' : '') + chip(n)).join('')
-    : '<span class="note">방문객이 본 순서가 쌓입니다</span>';
-  $('#pathInfo').textContent = seq.length ? `#${sp.id} · ${seq.length}곳` : '';
-  $('#flows').innerHTML = (st.transitions || []).slice(0, 4).map(t => `<span class="flow-tag">${t.from} → ${t.to} (${t.n})</span>`).join('');
-
+  if(state.running && sp) select.value=sp.id;
+  viewer.selectedId=sp?.id;
+  const z=zoneByName(sp?.looking_at);
+  const focus=$('#focus');
+  focus.style.setProperty('--zc', z?.color||'#8fa5ab');
+  const focusKey=[sp?.id,z?.name,state.src,state.file].join('|');
+  if(focus.dataset.key!==focusKey || !focus.querySelector('.readout')){
+    focus.dataset.key=focusKey;
+    focus.innerHTML='<div class="who">'+(sp?'#'+String(sp.id).padStart(2,'0')+'  ·  현재 시선':'현재 시선')+'</div>'+
+      '<div class="readout"><div><strong>'+escape(z?.name || (sp?'구역 밖':'대기 중'))+'</strong>'+
+      '<div class="duration"></div></div>'+(z?.img?'<img src="'+z.img+'" alt="">':'')+'</div><div class="detail"></div>';
+  }
+  focus.querySelector('.duration').textContent=z?(sp.cur_sec||0).toFixed(1)+'초':'';
+  focus.querySelector('.detail').textContent=sp ? '거리 '+Math.round(Math.hypot(...sp.pos_cm))+' cm'+
+    (sp.jitter_deg!=null?'   ·   지터 '+sp.jitter_deg.toFixed(2)+'°':'')+(sp.calibrated?'   ·   보정됨':''):'';
+  const totals=st.totals||{};
+  const ps=products().slice().sort((a,b)=>(totals[b.name]||0)-(totals[a.name]||0));
+  const sum=ps.reduce((s,p)=>s+(totals[p.name]||0),0);
+  $('#kpiTotal').textContent=(st.total_visitors||0)+'명';
+  $('#kpiSec').textContent=sum.toFixed(1)+'초';
+  $('#bars').innerHTML=ps.map((q,i)=>{
+    const time=totals[q.name]||0;
+    return '<div class="bar" style="--bar:'+q.color+'"><span class="rank">0'+(i+1)+'</span><b>'+escape(q.name)+
+      '</b><span class="track"><i style="width:'+time/Math.max(sum,.1)*100+'%"></i></span><em>'+time.toFixed(1)+'초</em></div>';
+  }).join('');
+  const seq=sp?.seq||[];
+  $('#path').innerHTML=seq.length ? seq.slice(-5).map(chip).join('<span class="arr">→</span>') : '<span class="note">첫 응시를 기다리고 있어요.</span>';
+  $('#pathInfo').textContent=sp?'#'+sp.id:'';
+  if (!$('#page-report').hidden) renderReport();
   const al = st.alerts?.[0];
   if (al) {
     $('#alertStrip').hidden = false;
-    $('#alertStrip').innerHTML = `<span>🔔</span><b>${al.msg}</b>`;
+    $('#alertStrip').innerHTML = escape(al.msg);
     $('#tlCard').hidden = false;
   } else {
     $('#alertStrip').hidden = true;
@@ -684,7 +835,10 @@ function renderDashboard() {
 
 /* ───────── 통계 리포트 ───────── */
 function renderReport() {
-  const st = state.liveState;
+  const st = state.videoData?.summary || state.liveState;
+  const demo = state.preview || state.src==='sim';
+  $('#reportTitle').textContent=demo?'시연 리포트 · 예시 데이터':state.videoData?'전체 영상 리포트':'체험 리포트';
+  $('#csvBtn').disabled=$('#jsonBtn').disabled=!!demo;
   const ps = products();
   const totMap = st.totals || {};
   const uniq = st.unique_counts || {};
@@ -695,47 +849,55 @@ function renderReport() {
   $('#reportKpis').innerHTML = `
     <div class="kpi"><small>누적 방문객</small><b>${st.total_visitors || 0}명</b></div>
     <div class="kpi"><small>총 시선 집중 시간</small><b>${sumSec.toFixed(1)}초</b></div>
-    <div class="kpi"><small>최고 주목 포스터</small><b>${top && (totMap[top.name] || 0) > 0 ? top.name : '-'}</b></div>
+    <div class="kpi"><small>최고 주목 포스터</small><b>${top && (totMap[top.name] || 0) > 0 ? escape(top.name) : '-'}</b></div>
     <div class="kpi"><small>감지된 시선 전환</small><b>${(st.transitions || []).reduce((a, b) => a + b.n, 0)}회</b></div>`;
 
+  $('#reportJourneys').innerHTML=[...state.journeys.values()].slice(-20).reverse().map(p=>{
+    const ranked=Object.entries(p.dwell).sort((a,b)=>b[1]-a[1]);
+    const best=ranked[0];
+    return '<div class="journey"><b>#'+p.id+'</b><div class="path">'+p.seq.map(chip).join('<span>→</span>')+'</div><span>'+
+      (best?escape(best[0])+' · '+best[1].toFixed(1)+'초':'응시 대기')+'</span></div>';
+  }).join('') || '<span class="note">아직 기록된 동선이 없어요.</span>';
   $('#reportTbl tbody').innerHTML = [...ps]
     .sort((a, b) => (totMap[b.name] || 0) - (totMap[a.name] || 0))
     .map(q => {
       const s = totMap[q.name] || 0, u = uniq[q.name] || 0, f = fix[q.name] || 0;
       const pct = sumSec > 0 ? (s / sumSec * 100).toFixed(1) : '0.0';
       const avg = f > 0 ? (s / f).toFixed(1) : '0.0';
-      return `<tr><td><span style="color:${q.color};font-weight:800">●</span> <b>${q.name}</b></td><td>${s.toFixed(1)}초</td><td>${pct}%</td><td>${u}명</td><td>${f}회</td><td>${avg}초</td></tr>`;
+      return `<tr><td><span style="color:${q.color};font-weight:800">●</span> <b>${escape(q.name)}</b></td><td>${s.toFixed(1)}초</td><td>${pct}%</td><td>${u}명</td><td>${f}회</td><td>${avg}초</td></tr>`;
     }).join('');
 
   $('#reportFlows').innerHTML = (st.transitions || []).length
-    ? st.transitions.map(t => `<div class="flow-item"><span>${t.from} → ${t.to}</span><b>${t.n}회</b></div>`).join('')
+    ? st.transitions.map(t => `<div class="flow-item"><span>${escape(t.from)} → ${escape(t.to)}</span><b>${t.n}회</b></div>`).join('')
     : '<p class="note">아직 시선 전환 데이터가 없습니다.</p>';
 
   $('#reportAlerts').innerHTML = (st.alerts || []).length
-    ? st.alerts.map(a => `<div class="flow-item"><span>${a.msg}</span><small>${a.sec}s</small></div>`).join('')
+    ? st.alerts.map(a => `<div class="flow-item"><span>${escape(a.msg)}</span><small>${a.sec}s</small></div>`).join('')
     : '<p class="note">6초 이상 집중 응시한 관람객 알림이 여기 기록됩니다.</p>';
 }
 
 $('#csvBtn').onclick = () => {
-  const st = state.liveState, ps = products(), totMap = st.totals || {};
+  const st = state.videoData?.summary || state.liveState, ps = products(), totMap = st.totals || {};
   const sumSec = ps.reduce((a, q) => a + (totMap[q.name] || 0), 0);
   const rows = [['포스터', '누적응시(초)', '점유율(%)', '관심방문자(명)', '시선고정횟수']];
   ps.forEach(q => {
     const s = totMap[q.name] || 0;
     rows.push([q.name, s.toFixed(1), sumSec > 0 ? (s / sumSec * 100).toFixed(1) : '0.0', st.unique_counts?.[q.name] || 0, st.fixations?.[q.name] || 0]);
   });
-  const csv = '\ufeff' + rows.map(r => r.map(c => `"${String(c).replace(/"/g, '""')}"`).join(',')).join('\r\n');
+  const csv = '\ufeff' + rows.map(r => r.map(c => `"${String(c).replace(/^[=+@-]/, "'$&").replace(/"/g, '""')}"`).join(',')).join('\r\n');
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
   a.download = `eyeview_report_${Date.now()}.csv`;
   a.click();
+  setTimeout(()=>URL.revokeObjectURL(a.href),1000);
 };
 
 $('#jsonBtn').onclick = () => {
   const a = document.createElement('a');
-  a.href = URL.createObjectURL(new Blob([JSON.stringify({ scene: state.file, stats: state.liveState, verify: state.verifyHistory }, null, 2)], { type: 'application/json' }));
+  a.href = URL.createObjectURL(new Blob([JSON.stringify({ scene: state.file, stats: state.videoData?.summary || state.liveState, journeys:[...state.journeys.values()], verify: state.src==='server_cam'?state.verifyHistory:[] }, null, 2)], { type: 'application/json' }));
   a.download = `eyeview_report_${Date.now()}.json`;
   a.click();
+  setTimeout(()=>URL.revokeObjectURL(a.href),1000);
 };
 
 /* ───────── 페이지 탭 ───────── */
@@ -753,19 +915,24 @@ document.querySelectorAll('#tabs button').forEach(b => {
 
 window.addEventListener('scene-saved', async e => {
   await loadScenes();
+  await setSource('server_cam');
   $('#sceneSel').value = e.detail;
   await useScene(e.detail);
   document.querySelector('#tabs [data-page="radar"]').click();
 });
 
 (async () => {
-  setSource('server_cam');
-  await loadSystem();
-  await probeCameras();
+  viewer.onPick=id=>{state.selectedId=id; renderDashboard();};
+  $('#roster').onclick=e=>{
+    const button=e.target.closest('[data-vid]');
+    if(button){state.selectedId=+button.dataset.vid; renderDashboard();}
+  };
+  await setSource('server_cam');
+  loadSystem();
   await loadSamples();
   const list = await loadScenes();
   if (list.length) {
-    const b4 = list.find(x => x.file === 'board4z.json') || list[list.length - 1];
+    const b4 = list.find(x => x.file === 'gallery.json') || list[list.length - 1];
     $('#sceneSel').value = b4.file;
     await useScene(b4.file);
   }
