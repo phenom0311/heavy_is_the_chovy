@@ -118,8 +118,9 @@ class L2CSDetector:
         if frame_bgr is None or frame_bgr.size == 0:
             return []
         H, W = frame_bgr.shape[:2]
-        # RetinaFace는 해상도에 비례해 느려지므로 검출용으로만 축소(384px)하고, L2CS 크롭은 원본 고해상도에서 추출
-        det_scale = min(1.0, 384.0 / max(W, H))
+        # 가로 단체 화면은 작은 얼굴이 384px 축소 때 사라질 수 있다.
+        detect_side = 768 if self.use_cuda and W > H else 384
+        det_scale = min(1.0, detect_side / max(W, H))
         det_img = cv2.resize(frame_bgr, (int(W * det_scale), int(H * det_scale)), interpolation=cv2.INTER_AREA) if det_scale < 0.99 else frame_bgr
         inv_s = 1.0 / det_scale
         with self._lock:
@@ -628,6 +629,7 @@ class GazeService:
         self.running = False
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
+        self.state_lock = threading.RLock()
         self.latest_state: dict[str, Any] = {"people": [], "totals": {}, "active_count": 0, "fps": 0.0}
         self.latest_preview_jpg: bytes | None = None
         self.privacy_blur = False
@@ -685,6 +687,7 @@ class GazeService:
         if not any(g.ok for g in self.grabbers):
             self.stop_cameras()
             raise RuntimeError(f"카메라 {self.cam_ids}를 열 수 없습니다. 다른 앱이 사용 중인지 확인하세요.")
+        self.fps = 0.0
         self.running = True
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
@@ -692,7 +695,7 @@ class GazeService:
     def stop_cameras(self):
         self.running = False
         if self._thread and self._thread.is_alive():
-            self._thread.join(timeout=1.5)
+            self._thread.join()
         self._thread = None
         self.latest_preview_jpg = None
         self._calib_job = self._verify_job = None
@@ -784,8 +787,12 @@ class GazeService:
             per_cam_dets.append(cdets)
 
         fused = fuse(obs, self.cams[:max(1, len(frames))], link_cm=55.0) if obs else []
-        state = self.tracker.step(fused, self.cams[:max(1, len(frames))], now, dt=dt)
+        with self.state_lock:
+            state = self.tracker.step(fused, self.cams[:max(1, len(frames))], now, dt=dt)
+            self._sample_job(state, now)
+        return self._publish(state, frames, per_cam_dets, build_preview, det)
 
+    def _sample_job(self, state, now):
         job = self._calib_job or self._verify_job
         if job and now >= job["start"]:
             v = self.tracker.visitors.get(job["person"])
@@ -804,6 +811,7 @@ class GazeService:
         # 한 프레임에만 결과를 내보내면 WebSocket 전송 주기에 따라 누락된다.
         state.update(self._result)
 
+    def _publish(self, state, frames, per_cam_dets, build_preview, det):
         state["fps"] = round(self.fps, 1)
         state["cams"] = [c.name for c in self.cams[:max(1, len(frames))]]
         state["device"] = "CUDA GPU" if det.use_cuda else "CPU"
@@ -894,8 +902,10 @@ class GazeService:
                 if self.privacy_blur:
                     roi = img[max(0, y1):max(0, y2), max(0, x1):max(0, x2)]
                     if roi.size:
-                        k = max(15, ((x2 - x1) // 4) | 1)
-                        img[max(0, y1):max(0, y2), max(0, x1):max(0, x2)] = cv2.GaussianBlur(roi, (k, k), 0)
+                        # 원본 크기의 큰 커널은 여러 얼굴에서 프리뷰 지연의 원인이 된다.
+                        tiny = cv2.resize(roi, (10, 12), interpolation=cv2.INTER_AREA)
+                        tiny = cv2.GaussianBlur(tiny, (5, 5), 1.5)
+                        roi[:] = cv2.resize(tiny, (roi.shape[1], roi.shape[0]))
                 cv2.rectangle(img, (x1, y1), (x2, y2), col, 2)
                 p0, p1 = d["p"]
                 ccx, ccy = (x1 + x2) // 2, (y1 + y2) // 2
@@ -929,7 +939,7 @@ class GazeService:
         return buf.tobytes() if ok else b""
 
     def _loop(self):
-        t0, n = time.time(), 0
+        t0, n = None, 0
         last_seq = None
         while self.running:
             seq = tuple(g.seq for g in self.grabbers)
@@ -941,7 +951,12 @@ class GazeService:
             if not any(f is not None for f in frames):
                 time.sleep(0.01)
                 continue
+            if not self.running:
+                break
             self.process_frames(frames)
+            if t0 is None:
+                t0 = time.time()
+                continue
             n += 1
             if time.time() - t0 >= 1.0:
                 self.fps = n / (time.time() - t0)

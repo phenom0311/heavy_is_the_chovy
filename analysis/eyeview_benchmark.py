@@ -47,9 +47,36 @@ def rms(values):
     return float(np.sqrt(np.mean(np.square(values)))) if len(values) else float("nan")
 
 
+def replica_load(service, cap, count):
+    """한 영상의 프레임을 메모리에서 복제해 1080p 다인원 처리량만 확인한다."""
+    tiles = []
+    for _ in range(90):
+        ok, frame = cap.read()
+        if not ok:
+            raise ValueError("At least 90 source frames required")
+        tiles.append(cv2.resize(frame, (216, 384)))
+    for copies in count:
+        service.tracker.reset_stats()
+        counts = []
+        for i in range(70):
+            wall = np.zeros((1080, 1920, 3), dtype=np.uint8)
+            for j in range(copies):
+                x = 38 + 233*j
+                wall[300:684, x:x+216] = tiles[(i + j*3) % len(tiles)]
+            if i == 10:
+                start = time.perf_counter()
+            state = service.process_frames([wall], i/30, 1/30, False)
+            if i >= 10:
+                counts.append(state["active_count"])
+        print(f"Replicas={copies} fps={60/(time.perf_counter()-start):.1f} "
+              f"min={min(counts)} peak={max(counts)} IDs={state['total_visitors']}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--camera", type=int)
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--camera", type=int)
+    source.add_argument("--replicas", action="store_true", help="3 and 8 copies, no images saved")
     parser.add_argument("--seconds", type=float, default=6)
     parser.add_argument("--sample", default="board4z_13243.mp4")
     parser.add_argument("--legacy", action="store_true")
@@ -71,6 +98,8 @@ def main():
         raise RuntimeError("Camera or video unavailable")
     frames = []
     try:
+        if args.replicas:
+            return replica_load(service, cap, (3, 8))
         fps = cap.get(cv2.CAP_PROP_FPS) or 30
         ok, frame = cap.read()
         if not ok:

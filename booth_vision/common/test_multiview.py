@@ -53,3 +53,13 @@ loc = c.to_local_point((0, 35, 130)); assert abs(loc[0]) < 1e-6 and abs(loc[1]) 
 cs, tg = cams_from_layout([{"name": "CAM1", "x": -80, "y": 40, "d": 0}, {"name": "A", "x": 0, "y": 0, "d": 0}])
 assert [k.name for k in cs] == ["CAM0", "CAM1"] and [t["name"] for t in tg] == ["A"]
 print("회전·자동조준 검사 통과")
+
+# 가까운 두 사람이 모두 연결 반경에 들어와도 다른 카메라의 이웃과 뒤섞이지 않는다.
+neighbors = [
+    dict(cam=ci, H=np.array([x, 20., 160.]), r=np.array([0., 0., -1.]), face_px=area, dist=160.)
+    for ci, x, area in [(0, 0., 100), (0, 34., 90), (1, 32., 80), (1, 2., 70)]
+]
+groups = fuse(neighbors, cams, link_cm=55)
+assert len(groups) == 2
+assert np.allclose([p["H"][0] for p in groups], [1., 33.])
+print("근접 관람객 카메라 연결 검사 통과")

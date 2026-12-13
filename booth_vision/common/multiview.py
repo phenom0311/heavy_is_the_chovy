@@ -78,10 +78,12 @@ def fuse(obs, cams, link_cm=35.0):
     → 사람 목록 [{"H", "r", "members", "best_cam", "front": [카메라별 정면도]}]"""
     people = []
     for o in sorted(obs, key=lambda o: -o["face_px"]):
-        for p in people:
-            if np.linalg.norm(p["H_sum"] / p["wH"] - o["H"]) < link_cm and o["cam"] not in {m["cam"] for m in p["members"]}:
-                break
-        else:
+        # 겹치는 연결 반경 안에서는 먼저 들어온 사람보다 가장 가까운 후보를 고른다.
+        available = [p for p in people if all(m["cam"] != o["cam"] for m in p["members"])]
+        def distance(p):
+            return np.linalg.norm(p["H_sum"] / p["wH"] - o["H"])
+        p = min(available, key=distance, default=None)
+        if p is None or distance(p) >= link_cm:
             p = {"H_sum": np.zeros(3), "wH": 0.0, "members": []}; people.append(p)
         w = 1.0 / max(o["dist"], 30.0)
         p["H_sum"] += w * o["H"]; p["wH"] += w; p["members"].append(o)

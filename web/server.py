@@ -675,15 +675,17 @@ async def gaze_start(p: dict):
 
 @app.post("/api/gaze/stop")
 async def gaze_stop():
-    G().stop_cameras()
+    await run_in_threadpool(G().stop_cameras)
     return {"ok": True}
 
 
 @app.post("/api/gaze/reset")
 async def gaze_reset():
-    G().start_calibration("reset")
-    G().tracker.reset_stats()
-    G().latest_state = {"people": [], "totals": {}, "active_count": 0, "fps": 0.0}
+    g = G()
+    with g.state_lock:
+        g.start_calibration("reset")
+        g.tracker.reset_stats()
+        g.latest_state = {"people": [], "totals": {}, "active_count": 0, "fps": 0.0}
     return {"ok": True}
 
 
@@ -691,7 +693,8 @@ async def gaze_reset():
 async def gaze_config(p: dict):
     g = G()
     if "pitch" in p:
-        g.set_tilt(float(np.clip(p["pitch"], -45, 45)))
+        with g.state_lock:
+            g.set_tilt(float(np.clip(p["pitch"], -45, 45)))
     if "tol" in p:
         g.tracker.tol_deg = float(p["tol"])
     if "alert_sec" in p:
@@ -716,7 +719,8 @@ async def gaze_calibrate(p: dict):
     if kind not in {"reset", "dist", "lens", "zone"}:
         raise HTTPException(400, "알 수 없는 보정 방식입니다.")
     try:
-        G().start_calibration(kind, target, duration, p.get("person"))
+        with G().state_lock:
+            G().start_calibration(kind, target, duration, p.get("person"))
     except ValueError as e:
         err(e)
     return {"ok": True, "kind": kind, "target": target}
@@ -729,7 +733,8 @@ async def gaze_verify(p: dict):
     if not target:
         raise HTTPException(400, "검증할 포스터 이름을 선택하세요.")
     try:
-        G().start_verify(target, duration, p.get("person"))
+        with G().state_lock:
+            G().start_verify(target, duration, p.get("person"))
     except ValueError as e:
         err(e)
     return {"ok": True, "target": target}
