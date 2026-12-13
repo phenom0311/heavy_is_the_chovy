@@ -1,8 +1,9 @@
 """GPU와 웹캠 없이 교차, 가림, 개인별 보정 및 검증을 재현한다."""
 import unittest
+from unittest.mock import Mock, patch
 import numpy as np
 
-from engine import GazeService, MultiPersonTracker, angular_rms
+from engine import GazeService, MultiPersonTracker, angular_rms, _CamGrabber
 from geometry import ray_from_angles
 from multiview import Cam
 
@@ -19,6 +20,31 @@ class TrackingTests(unittest.TestCase):
         ray = np.array([.05, 0, -.99])
         self.assertLess(angular_rms([ray, ray*2]), .00001)
         self.assertAlmostEqual(angular_rms([ray_from_angles(i, 0) for i in [-3, 3]]), 3.)
+
+    def test_disconnected_camera(self):
+        with patch("engine.open_cam_capture", return_value=None):
+            grabber = _CamGrabber(0)
+        image = np.full((48, 64, 3), 170, dtype=np.uint8)
+        grabber._latest = (10., image)
+        self.assertIs(grabber.snapshot(10.1)[1], image)
+        self.assertEqual(grabber.snapshot(10.4), (0., None))
+
+        service = GazeService()
+        service.configure_scene([ZONE], [
+            dict(name="CAM0", x=0, y=0, d=0), dict(name="CAM1", x=40, y=0, d=0)
+        ])
+        service._detector = Mock(use_cuda=False)
+        service._detector.detect.return_value = []
+        state = service.process_frames([None, image], now=1.)
+        self.assertEqual(state["offline_cams"], ["CAM0"])
+        self.assertTrue(service.latest_preview_jpg)
+        service.tracker.step([observation(0)], service.cams, now=1.1)
+        state = service.process_frames([None, None], now=1.8)
+        self.assertEqual(state["active_count"], 0)
+        self.assertEqual(state["offline_cams"], ["CAM0", "CAM1"])
+        self.assertIsNone(service.latest_preview_jpg)
+        self.assertEqual(service._detector.detect.call_count, 1)
+        self.assertFalse(service.process_frames([image, image], now=2.)["offline_cams"])
 
     def test_crossing(self):
         tracker = MultiPersonTracker([ZONE])

@@ -302,6 +302,11 @@ $('#videoSel').onchange = e => {
 };
 
 /* ───────── 실시간 카메라 WebSocket ───────── */
+function hideCameraFrame() {
+  $('#pip').classList.add('empty');
+  $('#livePreview').removeAttribute('src');
+}
+
 function openWS() {
   if (state.ws && state.ws.readyState <= 1) return state.ws;
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -311,8 +316,21 @@ function openWS() {
     if(state.ws!==ws) return;
     state.ws=null;
     if(state.running) {
+      hideCameraFrame();
+      state.liveState = {...state.liveState,people:[],active_count:0,fps:0};
+      viewer.updateLive([],state.liveState.heatmap);
+      renderDashboard();
       syncMode('재연결 중','서버 연결을 확인하고 있어요.');
-      setTimeout(()=> { if(state.running) openWS(); },1200);
+      setTimeout(async ()=>{
+        if(!state.running || state.ws) return;
+        const sys = await fetch('/api/system').then(r=>r.json()).catch(()=>null);
+        if(!state.running || state.ws) return;
+        if(sys?.gaze_running===false) {
+          state.running=false;
+          await stopAll();
+          syncMode('측정 종료','서버가 다시 시작됐어요. 카메라 시작을 눌러 주세요.');
+        } else openWS();
+      },1200);
     }
   };
   state.ws = ws;
@@ -328,7 +346,17 @@ function applyLivePayload(d) {
     if(v?.ok) { state.verifyHistory.unshift(v); renderVerifyBox(v); }
     else $('#verifyResult').textContent=d.calib_msg || v?.msg;
   }
-  syncMode('실시간',d.active_count ? '관람객 번호를 누르면 시선 이동을 볼 수 있어요.' : '카메라 앞에서 포스터를 바라보세요.');
+  const missing = d.offline_cams || [];
+  const noSignal = missing.length>0 && missing.length===d.cams?.length;
+  if(noSignal) {
+    hideCameraFrame();
+    syncMode('신호 없음','카메라 연결을 확인하세요. 신호가 돌아오지 않으면 측정을 종료한 뒤 다시 시작하세요.');
+  } else if(missing.length) {
+    syncMode('일부 연결',missing.join(', ')+' 신호가 없어 연결된 카메라만 사용 중이에요.');
+  } else {
+    syncMode('실시간',d.active_count ? '관람객 번호를 누르면 시선 이동을 볼 수 있어요.' : '카메라 앞에서 포스터를 바라보세요.');
+  }
+  $('#modeLabel').classList.toggle('live',!noSignal);
   if (d.preview) {
     $('#pip').classList.remove('empty');
     $('#livePreview').hidden = false;
@@ -340,7 +368,7 @@ function applyLivePayload(d) {
   const {preview: frame, ...stats} = d;
   state.liveState = stats;
   remember(stats.people||[]);
-  viewer.updateLive(d.people || [], d.heatmap || []);
+  viewer.updateLive(noSignal ? [] : (d.people || []), d.heatmap || []);
   renderDashboard();
 }
 
@@ -642,8 +670,7 @@ async function stopAll() {
   $('#vid').pause();
   if($('#vid').src.startsWith('blob:')) URL.revokeObjectURL($('#vid').src);
   $('#vid').removeAttribute('src');
-  $('#livePreview').removeAttribute('src');
-  $('#pip').classList.add('empty');
+  hideCameraFrame();
   $('#lensBtn').hidden=$('#quickVerifyBtn').hidden=true;
   if(state.src==='server_cam') $('#runBtn').textContent='카메라 시작';
   if(wasRunning){

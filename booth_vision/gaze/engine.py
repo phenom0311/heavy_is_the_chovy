@@ -583,8 +583,7 @@ class _CamGrabber:
         self.max_w = max_w
         self.cap = open_cam_capture(idx, max_w, max_h)
         self.ok = self.cap is not None
-        self.frame: np.ndarray | None = None
-        self.seq = 0
+        self._latest: tuple[float, np.ndarray | None] = (0.0, None)
         self._stop = False
         self._thread: threading.Thread | None = None
 
@@ -600,10 +599,14 @@ class _CamGrabber:
                 if f.shape[1] > self.max_w:
                     nh = int(f.shape[0] * self.max_w / f.shape[1])
                     f = cv2.resize(f, (self.max_w, nh), interpolation=cv2.INTER_AREA)
-                self.frame = f
-                self.seq += 1
+                self._latest = (time.monotonic(), f)
             else:
                 time.sleep(0.01)
+
+    def snapshot(self, now):
+        # 취득 시각과 영상을 함께 교체한다. 끊긴 장치의 마지막 얼굴을 재사용하지 않는다.
+        stamp, frame = self._latest
+        return (stamp, frame) if now - stamp <= .35 else (0.0, None)
 
     def stop(self):
         self._stop = True
@@ -817,10 +820,13 @@ class GazeService:
         state["fps"] = round(self.fps, 1)
         state["cams"] = [c.name for c in self.cams[:max(1, len(frames))]]
         state["device"] = "CUDA GPU" if det.use_cuda else "CPU"
-        if build_preview and frames and frames[0] is not None:
-            self.latest_preview_jpg = self._render_preview(frames, per_cam_dets, state["people"])
+        if build_preview:
+            state["offline_cams"] = [name for name, frame in zip(state["cams"], frames) if frame is None]
+            preview = self._render_preview(frames, per_cam_dets, state["people"])
 
         with self._lock:
+            if build_preview:
+                self.latest_preview_jpg = preview or None
             self.latest_state = state
         return state
 
@@ -943,16 +949,25 @@ class GazeService:
     def _loop(self):
         t0, n = None, 0
         last_seq = None
+        next_idle = time.monotonic() + .5
         while self.running:
-            seq = tuple(g.seq for g in self.grabbers)
+            now = time.monotonic()
+            snapshots = [g.snapshot(now) for g in self.grabbers]
+            seq = tuple(stamp for stamp, _ in snapshots)
+            frames = [frame for _, frame in snapshots]
+            if not any(seq):
+                if now >= next_idle:
+                    # 빈 관측도 보내야 ID가 만료되고 화면과 보정 타이머가 멈추지 않는다.
+                    self.fps = 0.0
+                    t0, n, last_seq = None, 0, None
+                    self.process_frames(frames)
+                    next_idle = now + .2
+                time.sleep(.02)
+                continue
             if seq == last_seq:
                 time.sleep(.003)
                 continue
             last_seq = seq
-            frames = [g.frame for g in self.grabbers]
-            if not any(f is not None for f in frames):
-                time.sleep(0.01)
-                continue
             if not self.running:
                 break
             self.process_frames(frames)

@@ -821,11 +821,12 @@ async def ws_gaze(ws: WebSocket):
             if g.running:
                 with g._lock:
                     payload = dict(g.latest_state)
+                    preview = g.latest_preview_jpg
                 if payload.get("t") == last_time:
                     continue
                 last_time = payload.get("t")
-                if g.latest_preview_jpg:
-                    payload["preview"] = "data:image/jpeg;base64," + base64.b64encode(g.latest_preview_jpg).decode()
+                if preview:
+                    payload["preview"] = "data:image/jpeg;base64," + base64.b64encode(preview).decode()
                 await ws.send_text(json.dumps(payload, ensure_ascii=False))
                 await asyncio.sleep(0)
             else:
