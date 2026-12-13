@@ -36,6 +36,8 @@ table{width:100%;border-collapse:collapse;font-size:12px}td,th{border-bottom:1px
 <link rel="stylesheet" href="service-layout.css">
 <script defer src="service-report.js"></script>
 <script defer src="service-layout.js"></script>
+<link rel="stylesheet" href="booth-scene.css">
+<script defer src="booth-scene.js"></script>
 </head>
 <body>
 <header>
@@ -494,7 +496,8 @@ function loop(){
   }
   ctx.restore(); // Product quadrants use screen coordinates, never mirrored.
   if(mode==="quad") drawQuadOverlay(dets, now, w, h, fresh);
-  if(mode==="b3d"){ stepCal3d(now, w, h); drawMap3d(dets); }
+  if(mode==="b3d"){ stepCal3d(now, w, h); drawMap3d(dets);
+    if(fresh) emitGaze(dets, now); }
   // 눈 확대 보기(가장 가까운 사람): 눈동자 중심이 제대로 잡히는지 확인용
   if($("#eyeZoom").checked && dets.length){
     const d = largest(dets); const zw=240, zh=110;
@@ -533,6 +536,28 @@ function loop(){
 }
 const largest = ds => ds.reduce((a,b)=> (a.info.box[2]>b.info.box[2]?a:b));
 
+/* ---------- 공간 스캔 연동 (booth-scene.js가 사용) ----------
+   공간 스캔 결과의 구역(3D 위치·크기)을 판정 대상으로 쓰고, 3D 모드의 사람 위치·시선을 이벤트로 내보낸다. */
+function emitGaze(dets, now){
+  const big = dets.length ? largest(dets) : null;
+  document.dispatchEvent(new CustomEvent("booth-gaze",{detail:{
+    people: dets.filter(d=>d.track&&d.track.g3).map(d=>({id:d.track.id, H:d.track.g3.H, r:d.track.g3.r, yaw:d.track.g3.yaw, pitch:d.track.g3.pitch,
+      hit:d.track.g3.hit?d.track.g3.hit.name:null, since:d.track.cur?(now-d.track.curSince)/1000:0, main:d===big})),
+    totals: Object.fromEntries(Object.entries(totals).map(([id,sec])=>[aoiById(id)?.name,sec]).filter(x=>x[0]))}}));
+}
+window.boothGaze = {
+  setZones(zs){
+    aois = zs.map((z,k)=>({id:"scan"+k, name:z.name, color:z.color||COLORS[k%COLORS.length], poly:[], centroid:null, spread:null,
+                           px:z.x, py:z.y, pd:z.d, w:z.w, h:z.h}));
+    totals = {}; tracks.forEach(t=>{ t.dwell={}; t.cur=null; t.alerted=new Set(); });
+    renderAois(); $("#modeSel").value="b3d"; $("#modeSel").dispatchEvent(new Event("change"));
+  },
+  isRunning: () => running,
+  calibrateDistance: () => $("#distCalBtn").click(),
+  calibrateLens: () => $("#lensCalBtn").click(),
+  setFlipX: v => { $("#flipX").checked = !!v; }
+};
+
 /* ---------- 3D 부스 모드 ----------
    좌표계 V(방문객 기준): X=방문객 오른쪽 +, Y=위 +, D=카메라로부터의 거리(방문객 쪽 +). 카메라 렌즈 = (0,0,0).
    MediaPipe 변환행렬(열 우선 4x4): 회전 R과 카메라 기준 머리 위치 T(대략 cm)를 줌. */
@@ -563,7 +588,8 @@ function gaze3d(d, t){
   for(const a of aois){ if(a.px==null) continue;
     const v=[a.px-H[0], a.py-H[1], a.pd-H[2]], n=Math.hypot(...v)||1;
     const ang = Math.acos(Math.max(-1,Math.min(1,(v[0]*r[0]+v[1]*r[1]+v[2]*r[2])/n)))*R2D;
-    a._ang = ang; if(ang<best){best=ang; hit=a;} }
+    const eff = a.w ? ang - Math.atan2(Math.max(a.w,a.h||0)/2, n)*R2D : ang;   // 스캔 구역은 크기만큼 허용(가장자리 기준)
+    a._ang = eff; if(eff<best){best=eff; hit=a;} }
   if(best>tol) hit=null;
   return {H, r, yaw:Y, pitch:P, rawYaw:t.sy3, rawPitch:t.sp3, toCamYaw, toCamPitch, rawDist:Math.abs(tz), hit, best};
 }

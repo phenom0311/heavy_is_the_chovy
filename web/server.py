@@ -1,0 +1,771 @@
+"""EyeView (아이뷰) — 통합 전시 공간 3D 스캔 & 실시간 다인원 시선 분석 서버
+
+실행: run_app.bat  →  http://127.0.0.1:8000
+  /                 통합 웹 앱 (공간 스캔 · 실시간 3D 시선 뷰어 · 전시 통계 리포트)
+  /api/scan/*       MoGe-2 / VGGT 3D 복원 + SAM 2.1 포스터 자동 탐지·원클릭 분할 + 저장
+  /api/gaze/*       GPU L2CS-Net 다인원·다중카메라 실시간 시선 추적 · 보정 · 영상 분석
+  /ws/gaze          실시간 다인원 3D 상태 + 프리뷰 스트리밍 WebSocket
+  /scenes/*         저장된 3D 부스 장면(JSON + 포인트 클라우드 + 포스터 썸네일)
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import io
+import json
+import re
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+import torch
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
+from PIL import Image
+import uvicorn
+
+WEB = Path(__file__).resolve().parent
+ROOT = WEB.parent
+SCENES = WEB / "scenes"
+SAMPLES = WEB / "samples"
+SCENES.mkdir(exist_ok=True)
+SAMPLES.mkdir(exist_ok=True)
+
+for p in (ROOT / "booth_vision" / "scan", ROOT / "booth_vision" / "common", ROOT / "booth_vision" / "gaze"):
+    if str(p) not in sys.path:
+        sys.path.insert(0, str(p))
+
+_A = None
+_GAZE = None
+
+
+def A():
+    """공간 스캔 모듈 지연 로드 (MoGe-2 / SAM 2.1 / VGGT)."""
+    global _A
+    if _A is None:
+        import space_scan_app as m
+        _A = m
+    return _A
+
+
+def G():
+    """다인원 시선 추적 서비스 지연 로드."""
+    global _GAZE
+    if _GAZE is None:
+        from engine import GazeService
+        _GAZE = GazeService()
+    return _GAZE
+
+
+S: dict[str, Any] = {"st": None}
+app = FastAPI(title="EyeView · 부스 시선 레이더")
+
+
+def jpeg_url(arr: np.ndarray, q: int = 88) -> str:
+    buf = io.BytesIO()
+    Image.fromarray(arr).save(buf, "JPEG", quality=q)
+    return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
+
+
+def err(e: Exception):
+    raise HTTPException(400, str(getattr(e, "message", None) or e))
+
+
+def zone_list(st: dict) -> list[dict]:
+    out = []
+    for i, o in enumerate(st["objects"]):
+        ys, xs = np.nonzero(o["mask"]) if "mask" in o else ([], [])
+        box = (
+            [int(np.percentile(xs, 2)), int(np.percentile(ys, 2)), int(np.percentile(xs, 98)), int(np.percentile(ys, 98))]
+            if len(xs)
+            else None
+        )
+        c = A().COLORS[i % len(A().COLORS)]
+        out.append({
+            "i": i,
+            "name": o["name"],
+            "kind": o.get("kind", "포스터"),
+            "x": round(float(o["x"]), 1),
+            "y": round(float(o["y"]), 1),
+            "d": round(float(o["d"]), 1),
+            "w": round(float(o["w"]), 1),
+            "h": round(float(o["h"]), 1),
+            "yaw": round(float(o.get("yaw", 0.0)), 1),
+            "side": "left" if o["x"] < 0 else "right",
+            "color": "#%02x%02x%02x" % tuple(c),
+            "box": box,
+        })
+    return out
+
+
+def cloud(st: dict, n: int = 80000) -> dict | None:
+    """3D 포인트 클라우드 (카메라 좌표 m: x 오른쪽, y 아래, z 앞)."""
+    if st.get("cloud") is not None and st.get("cloud_rgb") is not None:
+        p, c = st["cloud"], st["cloud_rgb"]
+        ok = np.isfinite(p).all(-1) & (p[:, 2] > 0)
+        p, c = p[ok], c[ok]
+        if not len(p):
+            return None
+        keep = p[:, 2] < np.percentile(p[:, 2], 99)
+        p, c = p[keep], c[keep]
+        if len(p) > n:
+            idx = np.random.default_rng(0).choice(len(p), n, replace=False)
+            p, c = p[idx], c[idx]
+        st.pop("cloud_px", None)
+        return {
+            "p": np.round(p, 3).reshape(-1).tolist(),
+            "c": c.astype(np.uint8).reshape(-1).tolist(),
+            "v": np.full(len(p), 0.5).tolist(),
+            "step": 0.005,
+        }
+
+    P = st["pts"]
+    H, W = P.shape[:2]
+    k = max(1, int(np.sqrt(H * W / n)))
+    gy, gx = np.mgrid[k // 2:H:k, k // 2:W:k]
+    ys, xs = gy.ravel(), gx.ravel()
+    p = P[ys, xs]
+    ok = np.isfinite(p).all(-1) & (p[:, 2] > 0)
+    if st.get("valid") is not None:
+        ok &= st["valid"][ys, xs].astype(bool)
+    ys, xs, p = ys[ok], xs[ok], p[ok]
+    if not len(ys):
+        return None
+    keep = p[:, 2] < np.percentile(p[:, 2], 99)
+    ys, xs, p = ys[keep], xs[keep], p[keep]
+    st["cloud_px"] = (ys, xs)
+    c = st["img"][ys, xs]
+    return {
+        "p": np.round(p, 3).reshape(-1).tolist(),
+        "c": c.reshape(-1).tolist(),
+        "v": np.round(ys / H, 3).tolist(),
+        "step": k / W,
+    }
+
+
+def p3(st: dict, px: tuple[int, int] | None) -> list[float] | None:
+    if not px:
+        return None
+    x, y = px
+    P = st["pts"]
+    H, W = P.shape[:2]
+    win = P[max(0, y - 6):min(H, y + 7), max(0, x - 6):min(W, x + 7)].reshape(-1, 3)
+    win = win[np.isfinite(win).all(-1)]
+    return np.round(np.median(win, 0), 3).tolist() if len(win) else None
+
+
+def cloud_zones(st: dict) -> list[int] | None:
+    if "cloud_px" not in st:
+        return None
+    ys, xs = st["cloud_px"]
+    lab = np.full(len(ys), -1, dtype=np.int32)
+    for i, o in enumerate(st["objects"]):
+        if "mask" in o:
+            lab[o["mask"][ys, xs]] = i
+    return lab.tolist()
+
+
+def extra_cams_view(st: dict) -> list[dict]:
+    out = []
+    for i, ec in enumerate(st.get("extra_cams", [])):
+        out.append({
+            "name": f"CAM{i + 1}",
+            "px": ec["px"],
+            "p3": p3(st, ec["px"]),
+            "cm": ec.get("cm"),
+        })
+    return out
+
+
+def view(st: dict, extra: dict | None = None) -> dict:
+    img = A().render_overlay(st).copy()
+    if st.get("stand_px"):
+        cv2.circle(img, st["stand_px"], 16, (255, 196, 0), 4)
+        cv2.circle(img, st["stand_px"], 4, (255, 196, 0), -1)
+    for i, ec in enumerate(st.get("extra_cams", [])):
+        px = ec["px"]
+        cv2.drawMarker(img, px, (0, 230, 255), cv2.MARKER_DIAMOND, 26, 3)
+        cv2.putText(img, f"CAM{i + 1}", (px[0] + 12, px[1] - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 230, 255), 2)
+    r = {
+        "image": jpeg_url(img),
+        "w": img.shape[1],
+        "h": img.shape[0],
+        "zones": zone_list(st),
+        "camera": st.get("origin_px"),
+        "stand": st.get("stand_px"),
+        "stand_cm": st.get("stand_cm"),
+        "extra_cams": extra_cams_view(st),
+        "cloud_zone": cloud_zones(st),
+        "cam3": p3(st, st.get("origin_px")),
+        "stand3": p3(st, st.get("stand_px")),
+    }
+    r.update(extra or {})
+    return r
+
+
+# ================================================================== 1. 공간 스캔 API
+@app.post("/api/scan/photo")
+async def scan_photo(files: list[UploadFile] = File(...)):
+    """사진 1장(MoGe-2 고속) 또는 여러 장/스캔 영상(VGGT + MoGe-2 실제 크기)으로 3D 부스 복원."""
+    t0 = time.time()
+    raw_items = []
+    for f in files:
+        raw_items.append((f.filename or "upload.jpg", await f.read()))
+
+    is_video = any(fn.lower().endswith((".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v")) for fn, _ in raw_items)
+    used_mode = "MoGe-2"
+    try:
+        if len(raw_items) >= 2 or is_video:
+            with tempfile.TemporaryDirectory(prefix="eyeview_scan_") as tmp:
+                paths = []
+                for idx, (fn, data) in enumerate(raw_items):
+                    ext = Path(fn).suffix or ".jpg"
+                    p = Path(tmp) / f"in_{idx}{ext}"
+                    p.write_bytes(data)
+                    paths.append(str(p))
+                try:
+                    st, *_ = await run_in_threadpool(A().analyze_multi, paths, 1, A().new_state())
+                    used_mode = "VGGT 다중시점"
+                except Exception:
+                    if is_video:
+                        frames = A().video_frames(paths[0], n=1)
+                        img0 = np.array(Image.open(frames[0]).convert("RGB"))
+                    else:
+                        img0 = np.array(Image.open(io.BytesIO(raw_items[0][1])).convert("RGB"))
+                    st, *_ = await run_in_threadpool(A().analyze, img0, A().new_state())
+        else:
+            img0 = np.array(Image.open(io.BytesIO(raw_items[0][1])).convert("RGB"))
+            st, *_ = await run_in_threadpool(A().analyze, img0, A().new_state())
+    except Exception as e:
+        err(e)
+
+    st["stand_px"] = st["stand_cm"] = None
+    st["extra_cams"] = []
+    S["st"] = st
+    return view(st, {
+        "cloud": cloud(st),
+        "mode": used_mode,
+        "device": A().DEVICE,
+        "msg": f"{used_mode} 3D 복원 완료 · {time.time() - t0:.1f}초 · 다음: 정면 카메라 위치를 클릭하세요",
+    })
+
+
+def _add_sam_poster(st: dict, x: int, y: int) -> dict:
+    """SAM 2.1 단 한 번의 클릭으로 포스터 영역과 3D 크기를 자동 추출."""
+    if not st["sam_ready"]:
+        A().sam().set_image(st["img"])
+        st["sam_ready"] = True
+    p = np.array([[x, y]], float)
+    l = np.array([1], int)
+    masks, scores, _ = A().sam().predict(point_coords=p, point_labels=l, multimask_output=True)
+    best_m = None
+    for idx in np.argsort(-scores):
+        m = masks[idx].astype(bool)
+        area = m.mean()
+        if 0.002 <= area <= 0.35:
+            best_m = m
+            break
+    if best_m is None:
+        best_m = masks[int(np.argmax(scores))].astype(bool)
+    s = A().summarize(st, best_m)
+    if s is None:
+        raise ValueError("선택한 영역의 3D 깊이를 얻지 못했습니다. 조금 다른 곳을 눌러주세요.")
+    n = sum(1 for o in st["objects"] if o.get("kind") != "카메라") + 1
+    st["objects"].append({"name": f"포스터 {n}", "kind": "포스터(AI)", "mask": best_m, **s})
+    return st["objects"][-1]
+
+
+def _add_box_poster(st: dict, x0: int, y0: int, x1: int, y1: int) -> dict:
+    H, W = st["valid"].shape
+    xa, xb = max(0, min(int(x0), int(x1))), min(W, max(int(x0), int(x1)))
+    ya, yb = max(0, min(int(y0), int(y1))), min(H, max(int(y0), int(y1)))
+    if xb - xa < 8 or yb - ya < 8:
+        raise ValueError("박스를 조금 더 크게 드래그해주세요.")
+    m = np.zeros((H, W), dtype=bool)
+    m[ya:yb, xa:xb] = True
+    s = A().summarize(st, m)
+    if s is None:
+        raise ValueError("드래그한 영역의 3D 깊이 점이 부족합니다.")
+    n = sum(1 for o in st["objects"] if o.get("kind") != "카메라") + 1
+    st["objects"].append({"name": f"포스터 {n}", "kind": "포스터(박스)", "mask": m, **s})
+    return st["objects"][-1]
+
+
+def zones_from_centers(st: dict, centers_px: list[tuple[int, int]], h: float = 90.0) -> list[dict]:
+    V = st["frame"].to_v(st["pts"].reshape(-1, 3)).reshape(st["pts"].shape)
+    pts = [v for v in (A()._v_at(st, p) for p in centers_px) if v is not None]
+    if not pts:
+        return []
+    pts = sorted(pts, key=lambda v: v[0])
+    xs = sorted([float(v[0]) for v in pts] + [0.0])
+    yc = float(np.median([v[1] for v in pts]))
+    d = float(np.median([v[2] for v in pts]))
+    zs = []
+    for i, v in enumerate(pts):
+        x = float(v[0])
+        j = xs.index(x)
+        gaps = ([x - xs[j - 1]] if j > 0 else []) + ([xs[j + 1] - x] if j + 1 < len(xs) else [])
+        half = min(gaps) / 2 if gaps else 40.0
+        mask = st["valid"] & (np.abs(V[..., 0] - x) < half) & (np.abs(V[..., 1] - yc) < h / 2) & (np.abs(V[..., 2] - d) < 25)
+        zs.append({"name": f"포스터 {i + 1}", "kind": "포스터(중심)", "mask": mask, "x": x, "y": yc, "d": d, "w": 2 * half, "h": h, "depth": 10.0})
+    return sorted(zs, key=lambda z: z["x"])
+
+
+@app.post("/api/scan/point")
+def scan_point(p: dict):
+    st = S["st"]
+    if st is None:
+        raise HTTPException(400, "먼저 부스 사진을 올려주세요.")
+    kind = p.get("kind", "camera")
+    try:
+        if kind == "camera":
+            x, y = int(p["x"]), int(p["y"])
+            st["origin_px"] = (x, y)
+            A().rebuild_frame(st)
+            try:
+                A().align_to_wall(st)
+            except Exception:
+                pass
+            st["objects"] = []
+            st["centers_px"] = []
+            st["extra_cams"] = []
+            if st.get("stand_px"):
+                v = A()._v_at(st, st["stand_px"])
+                st["stand_cm"] = [round(float(t), 1) for t in v] if v is not None else None
+        elif kind == "extra_cam":
+            if st["frame"] is None:
+                raise HTTPException(400, "정면 카메라(CAM0) 자리를 먼저 찍어주세요.")
+            x, y = int(p["x"]), int(p["y"])
+            v = A()._v_at(st, (x, y))
+            if v is None:
+                raise HTTPException(400, "그 지점의 깊이를 못 구했습니다. 조금 옆을 찍어주세요.")
+            st.setdefault("extra_cams", []).append({"px": (x, y), "cm": [round(float(t), 1) for t in v]})
+        elif kind == "stand":
+            if st["frame"] is None:
+                raise HTTPException(400, "카메라 자리를 먼저 찍어주세요.")
+            x, y = int(p["x"]), int(p["y"])
+            v = A()._v_at(st, (x, y))
+            if v is None:
+                raise HTTPException(400, "그 지점의 깊이를 못 구했습니다. 바닥을 다시 찍어주세요.")
+            st["stand_px"] = (x, y)
+            st["stand_cm"] = [round(float(t), 1) for t in v]
+        elif kind == "sam_poster":
+            if st["frame"] is None:
+                raise HTTPException(400, "카메라 자리를 먼저 찍어주세요.")
+            _add_sam_poster(st, int(p["x"]), int(p["y"]))
+        elif kind == "box":
+            if st["frame"] is None:
+                raise HTTPException(400, "카메라 자리를 먼저 찍어주세요.")
+            _add_box_poster(st, int(p["x0"]), int(p["y0"]), int(p["x1"]), int(p["y1"]))
+        elif kind == "poster":
+            if st["frame"] is None:
+                raise HTTPException(400, "카메라 자리를 먼저 찍어주세요.")
+            st.setdefault("centers_px", []).append((int(p["x"]), int(p["y"])))
+            st["objects"] = zones_from_centers(st, st["centers_px"])
+        elif kind == "undo":
+            if st.get("objects"):
+                st["objects"].pop()
+            if st.get("centers_px"):
+                st["centers_px"].pop()
+        elif kind == "delete_zone":
+            idx = int(p.get("index", -1))
+            if 0 <= idx < len(st["objects"]):
+                st["objects"].pop(idx)
+        elif kind == "delete_cam":
+            idx = int(p.get("index", -1))
+            if 0 <= idx < len(st.get("extra_cams", [])):
+                st["extra_cams"].pop(idx)
+    except HTTPException:
+        raise
+    except Exception as e:
+        err(e)
+    return view(st)
+
+
+@app.post("/api/scan/auto_posters")
+async def scan_auto_posters():
+    """SAM 2.1 + 3D 벽면 법선 분석으로 부스 벽면의 포스터들을 자동 탐지."""
+    st = S["st"]
+    if st is None or st["frame"] is None:
+        raise HTTPException(400, "사진과 정면 카메라 자리가 먼저 필요합니다.")
+    t0 = time.time()
+
+    def _run():
+        try:
+            A().align_to_wall(st)
+        except Exception:
+            pass
+        fr = st["frame"]
+        V = fr.to_v(st["pts"].reshape(-1, 3)).reshape(st["pts"].shape)
+        ok = st["valid"] & np.isfinite(V).all(-1)
+        H, W = ok.shape
+        ox, oy = st["origin_px"]
+        ms = A().amg().generate(st["img"])
+        cands = []
+        for m in sorted(ms, key=lambda r: -r["predicted_iou"]):
+            mask = m["segmentation"].astype(bool)
+            area = mask.mean()
+            if not 0.003 <= area <= 0.28:
+                continue
+            if mask[oy, ox]:
+                continue
+            bx, by, bw, bh = m["bbox"]
+            if bx <= 2 or by <= 2 or bx + bw >= W - 2 or by + bh >= H - 2:
+                continue
+            fill = mask.sum() / max(bw * bh, 1)
+            if fill < 0.45:
+                continue
+            if (mask & ok).sum() < 0.45 * mask.sum():
+                continue
+            if st.get("normal") is not None:
+                nrm = st["normal"][mask & ok].mean(0)
+                nrm /= np.linalg.norm(nrm) + 1e-9
+                if abs(float(nrm @ fr.up)) > 0.62:
+                    continue
+            s = A().summarize(st, mask)
+            if s is None:
+                continue
+            if abs(s["d"]) > 160 or abs(s["x"]) > 380 or not (-140 <= s["y"] <= 180):
+                continue
+            if not (14.0 <= s["w"] <= 240.0 and 14.0 <= s["h"] <= 240.0):
+                continue
+            if any((mask & c["mask"]).sum() > 0.35 * min(mask.sum(), c["mask"].sum()) for c in cands):
+                continue
+            cands.append({"mask": mask, "kind": "포스터(자동)", **s})
+        cands.sort(key=lambda c: (round(c["y"] / 60.0) * -1, c["x"]))
+        for i, c in enumerate(cands):
+            c["name"] = f"포스터 {i + 1}"
+        return cands
+
+    try:
+        cands = await run_in_threadpool(_run)
+    except Exception as e:
+        err(e)
+    if not cands:
+        raise HTTPException(400, "포스터 후보를 자동으로 찾지 못했습니다. 포스터 위를 한 번씩 클릭(AI 분할)해보세요.")
+    st["objects"] = cands
+    return view(st, {"msg": f"포스터 {len(cands)}개 자동 탐지 완료 ({time.time() - t0:.1f}초)"})
+
+
+@app.post("/api/scan/scale")
+def scan_scale(p: dict):
+    """특정 구역의 실제 가로 폭(cm)으로 3D 전체 스케일 보정."""
+    st = S["st"]
+    if st is None or not st["objects"]:
+        raise HTTPException(400, "먼저 구역을 하나 이상 지정해주세요.")
+    idx = int(p.get("index", 0))
+    real_cm = float(p.get("real_cm", 0))
+    if not (0 <= idx < len(st["objects"])) or real_cm <= 5:
+        raise HTTPException(400, "올바른 구역과 실제 크기(cm)를 입력하세요.")
+    meas = float(st["objects"][idx]["w"])
+    if meas < 1:
+        raise HTTPException(400, "측정 폭이 너무 작습니다.")
+    k = real_cm / meas
+    st["pts"] = st["pts"] * k
+    st["scale"] = st.get("scale", 1.0) * k
+    if st.get("cloud") is not None:
+        st["cloud"] = st["cloud"] * k
+    A().rebuild_frame(st)
+    if st.get("stand_px"):
+        v = A()._v_at(st, st["stand_px"])
+        st["stand_cm"] = [round(float(t), 1) for t in v] if v is not None else None
+    for ec in st.get("extra_cams", []):
+        v = A()._v_at(st, ec["px"])
+        if v is not None:
+            ec["cm"] = [round(float(t), 1) for t in v]
+    return view(st, {"cloud": cloud(st), "msg": f"실제 크기 보정 ×{k:.2f} 적용 완료"})
+
+
+@app.post("/api/scan/quick_preset")
+def scan_quick_preset(p: dict):
+    """사진 스캔 없이 어느 자리/전시장에서도 1초 만에 바로 테스트·시연할 수 있는 3D 배치 생성."""
+    preset = p.get("preset", "desk2")
+    pal = ["#4c8dff", "#3fcf8e", "#f5b041", "#c084fc"]
+    if preset == "booth4":
+        title = "전시 부스 4구역(기본)"
+        slug = "booth4_quick"
+        specs = [("구역 A", -105, 10, 0, 52, 75), ("구역 B", -42, 10, 0, 52, 75),
+                 ("구역 C", 42, 10, 0, 52, 75), ("구역 D", 105, 10, 0, 52, 75)]
+        stand = {"x": 0.0, "y": -85.0, "d": 150.0}
+    else:
+        title = "내 자리 좌·우 테스트"
+        slug = "desk2_quick"
+        specs = [("왼쪽 구역", -48, 5, 0, 54, 65), ("오른쪽 구역", 48, 5, 0, 54, 65)]
+        stand = {"x": 0.0, "y": -60.0, "d": 80.0}
+
+    zones = [
+        {"name": nm, "x": float(x), "y": float(y), "d": float(d), "w": float(w), "h": float(h), "yaw": 0.0,
+         "color": pal[i % len(pal)], "img": None}
+        for i, (nm, x, y, d, w, h) in enumerate(specs)
+    ]
+    cams = [{"name": "CAM0", "x": 0.0, "y": 0.0, "d": 0.0, "yaw": 0.0, "pitch": 0.0}]
+    out = SCENES / f"{slug}.json"
+    out.write_text(json.dumps({"title": title, "units": "cm", "zones": zones, "cams": cams, "stand": stand}, ensure_ascii=False), encoding="utf-8")
+    idx = SCENES / "index.json"
+    lst = json.loads(idx.read_text(encoding="utf-8")) if idx.exists() else []
+    lst = [x for x in lst if x["file"] != out.name] + [{"file": out.name, "title": title, "t": int(time.time())}]
+    idx.write_text(json.dumps(lst, ensure_ascii=False, indent=1), encoding="utf-8")
+    return {"file": out.name, "msg": f"'{title}' 생성 완료"}
+
+
+@app.post("/api/scan/save")
+def scan_save(p: dict):
+    st = S["st"]
+    if st is None or not st["objects"]:
+        raise HTTPException(400, "포스터 구역을 먼저 만들어주세요.")
+    edits = p.get("zones") or []
+    names = p.get("names") or []
+    for i, o in enumerate(st["objects"]):
+        if i < len(names) and str(names[i]).strip():
+            o["name"] = str(names[i]).strip()
+        if i < len(edits) and isinstance(edits[i], dict):
+            e = edits[i]
+            if str(e.get("name", "")).strip():
+                o["name"] = str(e["name"]).strip()
+            for k in ("x", "y", "d", "w", "h", "yaw"):
+                if k in e and e[k] is not None:
+                    o[k] = float(e[k])
+
+    obj_names = [o["name"] for o in st["objects"]]
+    if len(set(obj_names)) != len(obj_names):
+        raise HTTPException(400, "포스터 구역 이름이 겹칩니다.")
+
+    title = (p.get("title") or "컴에듀니온 부스").strip()
+    slug = re.sub(r"[^0-9A-Za-z가-힣_-]+", "_", title)[:40] or "scene"
+
+    cams_cfg = [{"name": "CAM0", "x": 0.0, "y": 0.0, "d": 0.0, "yaw": 0.0, "pitch": 0.0}]
+    for i, ec in enumerate(st.get("extra_cams", [])):
+        if ec.get("cm"):
+            cx, cy, cd = ec["cm"]
+            cams_cfg.append({"name": f"CAM{i + 1}", "x": cx, "y": cy, "d": cd})
+
+    import web_scene
+    A().SCENE_DIR = ROOT / "booth_vision" / "runtime" / "scene"
+    A().export_scene(st)
+
+    objs = [{k: float(o.get(k, 0.0)) for k in ("x", "y", "d", "w", "h", "yaw")} | {"name": o["name"]} for o in st["objects"]]
+    layout_payload = {"units": "cm", "objects": objs + [c for c in cams_cfg if c["name"] != "CAM0"]}
+    (ROOT / "booth_vision" / "booth_layout.json").write_text(
+        json.dumps(layout_payload, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+    stand = dict(zip("xyd", st["stand_cm"])) if st.get("stand_cm") else None
+    out = web_scene.build(A().SCENE_DIR, objs, SCENES / f"{slug}.json", n_pts=55000, title=title, cams=cams_cfg, stand=stand)
+    return {"file": out.name, "msg": f"저장 완료: {title} · 포스터 {len(objs)}개 · 카메라 {len(cams_cfg)}대"}
+
+
+# ================================================================== 2. 장면 & 시스템 API
+@app.get("/api/scenes")
+async def scenes():
+    idx = SCENES / "index.json"
+    return JSONResponse(json.loads(idx.read_text(encoding="utf-8")) if idx.exists() else [])
+
+
+@app.get("/api/system")
+async def system_info():
+    has_gpu = torch.cuda.is_available()
+    gpu_name = torch.cuda.get_device_name(0) if has_gpu else None
+    weights_ok = (ROOT / "models" / "L2CSNet_gaze360.pkl").exists()
+    g = G()
+    return {
+        "cuda": has_gpu,
+        "gpu_name": gpu_name,
+        "l2cs_weights": weights_ok,
+        "gaze_running": g.running,
+        "cam_ids": g.cam_ids,
+        "device": "CUDA GPU" if has_gpu else "CPU",
+    }
+
+
+@app.get("/api/cameras")
+async def list_cameras():
+    from engine import probe_cameras
+    cams = await run_in_threadpool(probe_cameras, 5)
+    return {"cameras": cams}
+
+
+# ================================================================== 3. 실시간 다인원 시선 API
+@app.post("/api/gaze/scene")
+async def gaze_set_scene(p: dict):
+    file = p.get("file")
+    tol = float(p.get("tol", 12.0))
+    if file:
+        sp = SCENES / file
+        if not sp.exists():
+            raise HTTPException(404, "장면 파일을 찾을 수 없습니다.")
+        sc = json.loads(sp.read_text(encoding="utf-8"))
+        G().configure_scene(sc.get("zones", []), sc.get("cams"), tol_deg=tol)
+    elif "zones" in p:
+        G().configure_scene(p["zones"], p.get("cams"), tol_deg=tol)
+    return {"ok": True, "objects": len(G().tracker.objects), "cams": [c.name for c in G().cams]}
+
+
+@app.post("/api/gaze/start")
+async def gaze_start(p: dict):
+    cam_ids = [int(x) for x in (p.get("cams") or [0])]
+    hfovs = [float(x) for x in (p.get("hfovs") or [70.0] * len(cam_ids))]
+    flips = [(bool(f.get("x", False)), bool(f.get("y", False))) for f in (p.get("flips") or [{}] * len(cam_ids))]
+    blur = bool(p.get("privacy_blur", False))
+    tol = float(p.get("tol", 12.0))
+    if p.get("scene"):
+        sp = SCENES / p["scene"]
+        if sp.exists():
+            sc = json.loads(sp.read_text(encoding="utf-8"))
+            G().configure_scene(sc.get("zones", []), sc.get("cams"), tol_deg=tol)
+    try:
+        await run_in_threadpool(G().start_cameras, cam_ids, hfovs, flips, blur)
+    except Exception as e:
+        err(e)
+    return {"ok": True, "cams": cam_ids, "device": "CUDA GPU" if G().detector().use_cuda else "CPU"}
+
+
+@app.post("/api/gaze/stop")
+async def gaze_stop():
+    G().stop_cameras()
+    return {"ok": True}
+
+
+@app.post("/api/gaze/reset")
+async def gaze_reset():
+    G().tracker.reset_stats()
+    return {"ok": True}
+
+
+@app.post("/api/gaze/config")
+async def gaze_config(p: dict):
+    g = G()
+    if "tol" in p:
+        g.tracker.tol_deg = float(p["tol"])
+    if "alert_sec" in p:
+        g.tracker.alert_sec = float(p["alert_sec"])
+    if "privacy_blur" in p:
+        g.privacy_blur = bool(p["privacy_blur"])
+    if "flip_x" in p or "flip_y" in p:
+        fx = bool(p.get("flip_x", g.flips[0][0] if g.flips else False))
+        fy = bool(p.get("flip_y", g.flips[0][1] if g.flips else False))
+        g.flips = [(fx, fy) for _ in range(max(1, len(g.flips)))]
+    if "hfov" in p:
+        hv = float(p["hfov"])
+        g.hfovs = [hv for _ in range(max(1, len(g.hfovs)))]
+    return {"ok": True}
+
+
+@app.post("/api/gaze/calibrate")
+async def gaze_calibrate(p: dict):
+    kind = p.get("kind", "lens")
+    target = p.get("target")
+    duration = float(p.get("duration", 2.0))
+    G().start_calibration(kind, target_zone=target, duration=duration)
+    return {"ok": True, "kind": kind, "target": target}
+
+
+@app.post("/api/gaze/verify")
+async def gaze_verify(p: dict):
+    target = p.get("target")
+    duration = float(p.get("duration", 3.0))
+    if not target:
+        raise HTTPException(400, "검증할 포스터 이름을 선택하세요.")
+    G().start_verify(target, duration=duration)
+    return {"ok": True, "target": target}
+
+
+@app.get("/api/gaze/preview.jpg")
+async def gaze_preview():
+    jpg = G().latest_preview_jpg
+    if not jpg:
+        return Response(status_code=204)
+    return Response(content=jpg, media_type="image/jpeg")
+
+
+@app.post("/api/gaze/analyze_video")
+async def gaze_analyze_video(
+    scene_file: str = Form(""),
+    sample_key: str = Form(""),
+    tol: float = Form(12.0),
+    flip_x: bool = Form(False),
+    file: UploadFile | None = File(None),
+):
+    """녹화 영상을 GPU 다인원 L2CS-Net 엔진으로 분석 (정답 시퀀스 없이 실제 3D 시선 판정)."""
+    g = G()
+    if scene_file:
+        sp = SCENES / scene_file
+        if sp.exists():
+            sc = json.loads(sp.read_text(encoding="utf-8"))
+            g.configure_scene(sc.get("zones", []), sc.get("cams"), tol_deg=tol)
+    g.flips = [(flip_x, False)]
+    g.calibs.clear()
+
+    if file is not None:
+        raw = await file.read()
+        with tempfile.TemporaryDirectory(prefix="eyeview_vid_") as tmp:
+            vp = Path(tmp) / (file.filename or "upload.mp4")
+            vp.write_bytes(raw)
+            res = await run_in_threadpool(g.analyze_video_file, vp, 8.0)
+            return res
+    elif sample_key:
+        vp = SAMPLES / sample_key
+        if not vp.exists():
+            raise HTTPException(404, f"샘플 영상을 찾을 수 없습니다: {sample_key}")
+        res = await run_in_threadpool(g.analyze_video_file, vp, 8.0)
+        return res
+    else:
+        raise HTTPException(400, "분석할 영상 파일이나 샘플을 선택하세요.")
+
+
+@app.websocket("/ws/gaze")
+async def ws_gaze(ws: WebSocket):
+    await ws.accept()
+    g = G()
+    try:
+        while True:
+            try:
+                msg = await asyncio.wait_for(ws.receive_text(), timeout=0.04)
+                data = json.loads(msg)
+                if data.get("type") == "frame" and data.get("image"):
+                    b64 = data["image"].split(",")[-1]
+                    arr = np.frombuffer(base64.b64decode(b64), np.uint8)
+                    fr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+                    if fr is not None:
+                        st = await run_in_threadpool(g.process_frames, [fr], None, None, True)
+                        payload = dict(st)
+                        if g.latest_preview_jpg:
+                            payload["preview"] = "data:image/jpeg;base64," + base64.b64encode(g.latest_preview_jpg).decode()
+                        await ws.send_text(json.dumps(payload, ensure_ascii=False))
+                    continue
+            except asyncio.TimeoutError:
+                pass
+
+            if g.running:
+                with g._lock:
+                    payload = dict(g.latest_state)
+                if g.latest_preview_jpg:
+                    payload["preview"] = "data:image/jpeg;base64," + base64.b64encode(g.latest_preview_jpg).decode()
+                await ws.send_text(json.dumps(payload, ensure_ascii=False))
+                await asyncio.sleep(0.03)
+            else:
+                await asyncio.sleep(0.12)
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        pass
+
+
+app.mount("/mp", StaticFiles(directory=str(ROOT / "web_demo" / "mediapipe")), name="mp")
+
+
+@app.get("/face_landmarker.task")
+async def model():
+    return FileResponse(ROOT / "web_demo" / "face_landmarker.task")
+
+
+app.mount("/", StaticFiles(directory=str(WEB), html=True), name="web")
+
+
+if __name__ == "__main__":
+    uvicorn.run(app, host="127.0.0.1", port=8000, log_level="warning")

@@ -127,6 +127,86 @@ def hit_test(head_v, ray, objects, tol_deg=15.0):
     return (best, best_ang) if best is not None and best_ang <= tol_deg else (None, best_ang)
 
 
+def _poster_axes(o):
+    """포스터/구역의 3D 중심, 가로(right), 세로(up), 법선(normal) 단위벡터를 반환. yaw(도) 선택 지원."""
+    yaw = math.radians(float(o.get("yaw", 0.0)))
+    # yaw=0이면 포스터는 XY 평면(D=const)에 있고, 앞면 법선은 방문객 쪽(+D)
+    right = np.array([math.cos(yaw), 0.0, -math.sin(yaw)], float)
+    up = np.array([0.0, 1.0, 0.0], float)
+    normal = np.array([math.sin(yaw), 0.0, math.cos(yaw)], float)
+    center = np.array([float(o["x"]), float(o["y"]), float(o["d"])], float)
+    return center, right, up, normal
+
+
+def hit_test_3d(head_v, ray, objects, tol_deg=12.0, current_name=None, hyst_deg=2.5):
+    """실제 3D 직사각형 포스터 면(w x h, 선택 yaw)과 시선 광선의 교점을 계산해 판정한다.
+    반환: (best_obj | None, best_edge_ang_deg, hit_point_3d | None)
+      - 광선이 포스터 직사각형 내부를 지나면 각도 오차 = 0° (중심과의 각도로 타이브레이크)
+      - 밖을 지나면 직사각형 가장자리/모서리까지의 실제 각도(°)를 계산
+      - current_name이 주어지면 히스테리시스(hyst_deg)로 경계 떨림 방지
+    """
+    head_v = np.asarray(head_v, float)
+    ray = np.asarray(ray, float)
+    rn = np.linalg.norm(ray)
+    if rn < 1e-9 or not objects:
+        return None, 180.0, None
+    ray = ray / rn
+
+    best, best_score, best_ang, best_pt = None, 1e9, 180.0, None
+    for o in objects:
+        center, right, up, normal = _poster_axes(o)
+        hw = max(float(o.get("w", 30.0)) / 2.0, 1.0)
+        hh = max(float(o.get("h", 40.0)) / 2.0, 1.0)
+        denom = float(np.dot(ray, normal))
+
+        # 광선과 포스터 평면 교점 (방문객이 포스터 앞면에서 바라보므로 denom < 0이 일반적)
+        if abs(denom) > 1e-4:
+            t = float(np.dot(center - head_v, normal) / denom)
+        else:
+            t = -1.0
+
+        if t > 5.0:
+            p_plane = head_v + t * ray
+            rel = p_plane - center
+            u = float(np.dot(rel, right))
+            v = float(np.dot(rel, up))
+            uc = max(-hw, min(hw, u))
+            vc = max(-hh, min(hh, v))
+            q = center + uc * right + vc * up
+            inside = (abs(u) <= hw) and (abs(v) <= hh)
+        else:
+            # 평면 뒤쪽이거나 평행하면 중심 방향 기준으로 가장자리 근사
+            p_plane = None
+            q = center
+            inside = False
+
+        vq = q - head_v
+        dq = np.linalg.norm(vq)
+        if dq < 1e-6:
+            continue
+        ang_edge = 0.0 if inside else math.degrees(math.acos(float(np.clip(np.dot(vq / dq, ray), -1.0, 1.0))))
+
+        vc_vec = center - head_v
+        dc = np.linalg.norm(vc_vec) + 1e-6
+        ang_center = math.degrees(math.acos(float(np.clip(np.dot(vc_vec / dc, ray), -1.0, 1.0))))
+
+        # 내부 히트면 ang_edge=0, 중심에 가까울수록 우선. 히스테리시스 적용
+        score = ang_edge + 0.02 * ang_center
+        if current_name and o.get("name") == current_name:
+            score -= hyst_deg
+
+        if score < best_score:
+            best_score = score
+            best = o
+            best_ang = ang_edge
+            best_pt = p_plane if inside else q
+
+    eff_tol = tol_deg + (hyst_deg if (best is not None and current_name and best.get("name") == current_name) else 0.0)
+    if best is not None and best_ang <= eff_tol:
+        return best, best_ang, best_pt
+    return None, best_ang, best_pt
+
+
 def load_layout(path):
     with open(path, encoding="utf-8") as f:
         return json.load(f)["objects"]

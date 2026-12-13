@@ -416,6 +416,11 @@ def content_zones(k, wall, st, merge_gap=6.0, d_tol=60.0):
         if len(P) < 0.3 * mask.sum() or len(P) < 50:          # 부스 앞면에서 먼 것(창밖·반사·복도)
             continue
         x0, x1 = np.percentile(P[:, 0], [8, 92]); y0, y1 = np.percentile(P[:, 1], [8, 92])
+        d0, d1 = np.percentile(P[:, 2], [10, 90])
+        if (d1 - d0) > 20 and (d1 - d0) > 0.5 * (y1 - y0):   # 바닥·천장처럼 누운 면(깊이만 길게 변함)은 포스터가 아님
+            continue
+        if not -130 <= np.median(P[:, 1]) <= 130:             # 카메라 높이에서 너무 먼 것(바닥 타일·천장)
+            continue
         if x1 - x0 > 0.55 * span_w or x1 - x0 < 3:            # 배경판 전체 같은 것 / 점
             continue
         items.append({"x0": x0, "x1": x1, "y0": y0, "y1": y1, "mask": mask, "side": -1 if (x0 + x1) / 2 < 0 else 1})
@@ -695,12 +700,15 @@ def export(st, widen=True):
         json.dump(data, f, ensure_ascii=False, indent=2)
     try:
         export_scene(st)                                      # 시선 뷰어용 3D 장면 + 구역 사진
+        import web_scene                                      # 웹 화면(run_web.bat)이 자동으로 읽는 장면 파일
+        web_scene.build(SCENE_DIR, data["objects"], WEB_SCENE, title="최근 스캔")
     except Exception as e:
         print("장면 저장 실패(배치도는 저장됨):", e)
     return path
 
 
 SCENE_DIR = LAYOUT_PATH.parent / "runtime" / "scene"
+WEB_SCENE = LAYOUT_PATH.parents[1] / "web_demo" / "scene" / "booth_scene.json"
 
 
 def export_scene(st, n=40000):

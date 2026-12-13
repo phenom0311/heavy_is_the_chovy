@@ -11,3 +11,5 @@ data/
 web_demo/*.zip
 web_demo/mediapipe/
 booth_vision/demo/output/
+web_demo/scene/
+web/samples/

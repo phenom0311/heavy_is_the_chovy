@@ -10,7 +10,7 @@ python -m pip install --upgrade pip
 echo [2/4] PyTorch 설치 (NVIDIA GPU가 있으면 CUDA 버전)
 where nvidia-smi >nul 2>nul
 if %errorlevel%==0 (
-  pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
+  pip install torch torchvision --index-url https://download.pytorch.org/whl/cu130 || pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
 ) else (
   pip install torch torchvision
 )
