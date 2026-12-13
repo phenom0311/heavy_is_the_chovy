@@ -578,7 +578,7 @@ def scan_save(p: dict):
     title = (p.get("title") or "컴에듀니온 부스").strip()
     slug = re.sub(r"[^0-9A-Za-z가-힣_-]+", "_", title)[:40] or "scene"
 
-    if slug in {"gallery", "board2z", "board4z", "index"}:
+    if slug.lower() in {"gallery", "board2z", "board4z", "index", "desk2_quick", "booth4_quick"}:
         slug = f"scan_{slug}"
     cams_cfg = [{"name": "CAM0", "x": 0.0, "y": 0.0, "d": 0.0, "yaw": 0.0, "pitch": 0.0}]
     for i, ec in enumerate(st.get("extra_cams", [])):
@@ -606,6 +606,12 @@ async def scenes():
     idx = SCENES / "index.json"
     entries = json.loads(idx.read_text(encoding="utf-8")) if idx.exists() else []
     return JSONResponse([{"file": "gallery.json", "title": "아이뷰 갤러리"}, *entries])
+
+
+@app.get("/samples/index.json")
+async def sample_index():
+    index = SAMPLES / "index.json"
+    return FileResponse(index) if index.is_file() else []
 
 
 @app.get("/api/system")
@@ -651,6 +657,8 @@ async def gaze_set_scene(p: dict):
 async def gaze_start(p: dict):
     cam_ids = [int(x) for x in (p.get("cams") or [0])]
     hfovs = [float(x) for x in (p.get("hfovs") or [70.0] * len(cam_ids))]
+    if len(hfovs) != len(cam_ids) or not all(0 < angle < 180 for angle in hfovs):
+        raise HTTPException(400, "각 카메라의 수평 화각을 확인하세요.")
     flips = [(bool(f.get("x", False)), bool(f.get("y", False))) for f in (p.get("flips") or [{}] * len(cam_ids))]
     blur = bool(p.get("privacy_blur", False))
     tol = float(p.get("tol", 12.0))
@@ -840,5 +848,15 @@ async def model():
 app.mount("/", StaticFiles(directory=str(WEB), html=True), name="web")
 
 
+class EyeViewServer(uvicorn.Server):
+    async def startup(self, sockets=None):
+        await super().startup(sockets=sockets)
+        if self.started and "--open" in sys.argv:
+            import webbrowser
+            url = f"http://{self.config.host}:{self.config.port}/"
+            if not await asyncio.to_thread(webbrowser.open, url):
+                print(f"브라우저에서 직접 열어 주세요  {url}")
+
+
 if __name__ == "__main__":
-    uvicorn.run(app, host="127.0.0.1", port=8000, log_level="warning")
+    EyeViewServer(uvicorn.Config(app, host="127.0.0.1", port=8000, log_level="warning")).run()

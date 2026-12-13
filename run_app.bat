@@ -1,7 +1,9 @@
 @echo off
+setlocal
 rem Booth gaze radar - new web app
-cd /d %~dp0
+cd /d "%~dp0"
 call env.bat
-start "" http://127.0.0.1:8000
-python web\server.py
+if /i "%~1"=="--offline" set "HF_HUB_OFFLINE=1"
+set "GRADIO_ANALYTICS_ENABLED=False"
+python web\server.py --open
 pause
