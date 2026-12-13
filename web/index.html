@@ -132,12 +132,12 @@
       <div class="source-indicator" id="modeLabel">시연 중</div>
       <div class="seg" id="srcSeg">
         <button data-src="server_cam" class="on">카메라</button>
-        <button data-src="video">영상 파일</button>
+        <button data-src="video">영상 재생</button>
         <button data-src="sim">직접 조작</button>
       </div>
 
       <div id="videoGroup" class="ctrl-grp" hidden>
-        <select id="videoSel"></select>
+        <select id="videoSel" aria-label="분석할 영상"></select>
       </div>
 
       <button class="primary" id="runBtn">카메라 시작</button>
@@ -225,10 +225,19 @@
 
     <div class="timeline" id="tlCard" hidden>
       <div class="tl-row" id="tlRow">
-        <span class="mono">TIMELINE</span>
-        <div class="tl" id="tlPred"></div>
+        <button id="playPause" class="mini" aria-label="재생">▶</button>
+        <output id="videoTime" class="mono">0:00 / 0:00</output>
+        <div class="seek-track">
+          <div class="tl" id="tlPred"></div>
+          <div class="tl-ph" id="tlPh"></div>
+          <input id="videoSeek" type="range" value="0" min="0" step="0.01" max="1" aria-label="영상 재생 위치">
+        </div>
+        <select id="videoSpeed" aria-label="재생 속도">
+          <option value="0.25">0.25×</option><option value="0.5">0.5×</option>
+          <option value="1" selected>1×</option><option value="1.5">1.5×</option>
+        </select>
+        <button class="mini" id="showVideo" aria-pressed="false">원본 보기</button>
       </div>
-      <div class="tl-ph" id="tlPh"></div>
       <div class="alert-strip" id="alertStrip" hidden></div>
     </div>
   </section>
