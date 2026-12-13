@@ -28,7 +28,7 @@ if str(COMMON) not in sys.path:
     sys.path.insert(0, str(COMMON))
 
 from geometry import angles_of, hit_test_3d, ray_from_angles
-from gaze_calib import apply_mapping, fit_mapping
+from gaze_calib import angle_between, apply_mapping, fit_mapping
 from multiview import Cam, cams_from_layout, fuse
 
 BV = Path(__file__).resolve().parents[1]
@@ -103,6 +103,9 @@ class L2CSDetector:
         sd = torch.load(self.weights, map_location=self.device)
         self.model.load_state_dict(sd)
         self.model.to(self.device).eval()
+        self.precise = self.use_cuda
+        if self.use_cuda:
+            self.model.half().to(memory_format=torch.channels_last)
 
         self.detector = RetinaFace(gpu_id=0) if self.use_cuda else RetinaFace()
         self.softmax = nn.Softmax(dim=1)
@@ -153,8 +156,10 @@ class L2CSDetector:
             batch = batch.permute(0, 3, 1, 2).float() / 255.0
             batch = (batch - self.mean) / self.std
 
-            with torch.amp.autocast("cuda", enabled=self.use_cuda, dtype=torch.float16):
-                gaze_pitch, gaze_yaw = self.model(batch)
+            if self.precise:
+                # L2CS 원본 입력 해상도. 크롭의 리사이즈는 GPU에서 일괄 처리한다.
+                batch = torch.nn.functional.interpolate(batch, size=448, mode="bilinear", align_corners=False)
+            gaze_pitch, gaze_yaw = self.model(batch.half() if self.use_cuda else batch)
             p_prob = self.softmax(gaze_pitch.float())
             y_prob = self.softmax(gaze_yaw.float())
             p_deg = (p_prob * self.idx_tensor).sum(dim=1) * 4.0 - 180.0
@@ -247,6 +252,15 @@ def gaze_local_angles(p0: float, p1: float, flip_x: bool = False, flip_y: bool =
 
 
 # ------------------------------------------------------------------ 다인원 추적기
+def angular_rms(rays):
+    """평균 시선 주변의 구면 각거리 RMS (도)."""
+    r = np.asarray(rays, float)
+    mean = r.mean(axis=0)
+    mean /= max(np.linalg.norm(mean), 1e-9)
+    angles = np.degrees(np.arccos(np.clip(r @ mean, -1, 1)))
+    return float(np.sqrt(np.mean(angles ** 2)))
+
+
 class VisitorState:
     def __init__(self, vid: int, H: np.ndarray, r: np.ndarray, now: float):
         self.id = vid
@@ -255,7 +269,13 @@ class VisitorState:
         self.H = self.H_flt.filter(H, now)
         self.r = self.r_flt.filter(r, now)
         self.r /= np.linalg.norm(self.r) + 1e-9
-        self.r_anchor = self.r.copy()
+        self.recent = [(now, self.r.copy())]
+        self.last_observation = H.copy()
+        self.base_ray = self.r.copy()
+        self.mapping = None
+        self.bank = []
+        self.stable_since = now
+        self.focus_time = 0.0
         self.r_hist: list[tuple[float, np.ndarray]] = [(now, self.r.copy())]
         self.vel = np.zeros(3, float)
         self.first_seen = now
@@ -299,6 +319,7 @@ class MultiPersonTracker:
         self.heatmap: list[dict] = []
         self.total_visitors = 0
         self.last_t: float | None = None
+        self.stabilize = True
 
     def set_objects(self, objects: list[dict]):
         self.objects = [o for o in objects if not _is_cam_zone(o)]
@@ -329,7 +350,9 @@ class MultiPersonTracker:
         #    - Stage 1: 고신뢰 검출(>=0.70)을 기존 방문객에 3D 예측 위치 기준으로 최적 배정
         #    - Stage 2: 저신뢰/측면 가림 검출(0.45~0.70)을 남은 기존 방문객에 이어붙여 ID 끊김 방지
         #    - 신규 방문객 ID는 고신뢰 검출에서만 생성(오검출 유령 ID 차단)
-        active_ids = list(self.visitors.keys())
+        # 만료한 ID는 매칭 전에 정리한다. 카메라 재연결 시 타인에게 보정값이 넘어가지 않는다.
+        self.visitors = {k: v for k, v in self.visitors.items() if now - v.last_seen <= 2.0}
+        active_ids = list(self.visitors)
         high_idx = [i for i, f in enumerate(fused) if max((m.get("score", 0.9) for m in f.get("members", [{}])), default=0.9) >= 0.70]
         low_idx = [i for i in range(len(fused)) if i not in high_idx]
         matched_f, matched_v = set(), set()
@@ -345,10 +368,10 @@ class MultiPersonTracker:
                 for ci, vid in enumerate(rem_v):
                     v = self.visitors[vid]
                     gap_t = min(1.2, now - v.last_seen)
-                    pred_H = v.H + v.vel * gap_t
+                    pred_H = v.last_observation + v.vel * min(gap_t, .55)
                     d3 = float(np.linalg.norm(pred_H - f["H"]))
                     if d3 < gate_cm:
-                        cost[ri, ci] = d3
+                        cost[ri, ci] = d3 + 12 * gap_t
             rows, cols = linear_sum_assignment(cost)
             for ri, ci in zip(rows, cols):
                 if cost[ri, ci] >= gate_cm:
@@ -360,27 +383,37 @@ class MultiPersonTracker:
                 v = self.visitors[vid]
                 dt_v = max(0.01, now - v.last_seen)
                 new_H = v.H_flt.filter(f["H"], now)
-                v.vel = 0.7 * v.vel + 0.3 * ((new_H - v.H) / dt_v)
+                v.last_observation = f["H"].copy()
+                v.vel = .7 * v.vel + .3 * np.clip((new_H - v.H) / dt_v, -220, 220)
                 v.H = new_H
                 r_raw = f["r"] / (np.linalg.norm(f["r"]) + 1e-9)
-                r_filt = self.visitors[vid].r_flt.filter(r_raw, now)
-                v.r = r_filt / (np.linalg.norm(r_filt) + 1e-9)
-
+                if dt_v > .25:
+                    v.r_hist.clear()
+                    v.recent.clear()
+                    v.r_flt = OneEuroVec(.85, .025)
+                    v.stable_since = now
+                if self.stabilize:
+                    # 3프레임 중앙값으로 단발성 이상치를 제거하고 빠른 전환은 바로 따라간다.
+                    v.recent = [(t, r) for t, r in v.recent[-2:] if now - t <= .16]
+                    v.recent.append((now, r_raw))
+                    if len(v.recent) == 3:
+                        r_raw = np.median([r for _, r in v.recent], axis=0)
+                        r_raw /= np.linalg.norm(r_raw) + 1e-9
+                    delta = float(np.linalg.norm(v.base_ray - r_raw))
+                    v.r_flt.min_cutoff = .48 + 1.35 * min(1., max(0., (delta - .10) / .25)) ** 2
+                r_filt = v.r_flt.filter(r_raw, now)
+                v.base_ray = r_filt / (np.linalg.norm(r_filt) + 1e-9)
+                v.r = (ray_from_angles(*apply_mapping(v.mapping, *angles_of(v.base_ray)))
+                       if v.mapping else v.base_ray)
+                v.r_hist = [(t, r) for t, r in v.r_hist if now - t <= .24]
                 v.r_hist.append((now, v.r.copy()))
-                v.r_hist = [(t0, r0) for (t0, r0) in v.r_hist if now - t0 <= 0.35]
-                if len(v.r_hist) >= 2:
-                    t_old, r_old = v.r_hist[0]
-                    span_t = max(0.08, now - t_old)
-                    d_ang = math.degrees(math.acos(float(np.clip(np.dot(r_old, v.r), -1.0, 1.0))))
-                    v.ang_vel = d_ang / span_t
-                    # 최근 0.35s 분산(지터)
-                    mean_r = np.mean([r0 for _, r0 in v.r_hist], axis=0)
-                    mean_r /= np.linalg.norm(mean_r) + 1e-9
-                    v.jitter_deg = float(np.mean([
-                        math.degrees(math.acos(float(np.clip(np.dot(r0, mean_r), -1.0, 1.0))))
-                        for _, r0 in v.r_hist
-                    ]))
-                v.gaze_state = "SACCADE" if v.ang_vel >= 38.0 else "FIXATION"
+                t_old, r_old = v.r_hist[0]
+                span = max(.05, now - t_old)
+                v.ang_vel = math.degrees(math.acos(float(np.clip(r_old @ v.r, -1, 1)))) / span
+                v.jitter_deg = angular_rms([r for _, r in v.r_hist])
+                if v.ang_vel >= 38 or (self.stabilize and v.jitter_deg > 3.2):
+                    v.stable_since = now
+                v.gaze_state = "FIXATION" if now - v.stable_since >= .08 else "SACCADE"
                 v.last_seen = now
                 v.best_cam = cams[f["best_cam"]].name if cams else "CAM0"
                 v.conf = max(m.get("score", 0.9) for m in f.get("members", [{}]))
@@ -398,28 +431,33 @@ class MultiPersonTracker:
             v = VisitorState(vid, f["H"], f["r"], now)
             v.best_cam = cams[f["best_cam"]].name if cams else "CAM0"
             v.conf = max(m.get("score", 0.9) for m in f.get("members", [{}]))
+            v.gaze_state = "SACCADE"
             self.visitors[vid] = v
             matched_v.add(vid)
 
-        # 2. 퇴장 유예 (2.0초) 및 시선 판정
-        stale_ids = [vid for vid, v in self.visitors.items() if now - v.last_seen > 2.0]
-        for vid in stale_ids:
-            del self.visitors[vid]
-
+        # 검출이 사라지면 ID만 잠시 보존하고 응시 통계와 판정은 중지한다.
         people_out = []
         for vid, v in sorted(self.visitors.items()):
             visible = vid in matched_v
-            if visible or (now - v.last_seen < 0.45):
+            if not visible and now - v.last_seen >= .45:
+                v.cur = None
+                v.focus_time = 0
+                continue
+            if visible:
                 hit, ang, hit_pt = hit_test_3d(
                     v.H, v.r, self.objects, tol_deg=self.tol_deg, current_name=v.cur, hyst_deg=2.5
                 )
             else:
                 hit, ang, hit_pt = None, 180.0, None
 
-            name = hit["name"] if hit is not None else None
-            v.hit_pt = [round(float(x), 1) for x in hit_pt] if hit_pt is not None else None
+            name = hit["name"] if visible and hit is not None and v.gaze_state == "FIXATION" else None
+            v.hit_pt = [round(float(x), 1) for x in hit_pt] if name and hit_pt is not None else None
             v.ang_err = round(float(ang), 1)
-            is_fix = v.gaze_state == "FIXATION"
+            is_fix = visible and v.gaze_state == "FIXATION"
+            if name != v.cur and visible:
+                v.focus_time = 0
+            if name:
+                v.focus_time += dt
 
             if name and is_fix:
                 v.dwell[name] = v.dwell.get(name, 0.0) + dt
@@ -446,14 +484,14 @@ class MultiPersonTracker:
                 v.cur = name
                 v.cur_since = now
 
-            if name and (now - v.cur_since) >= self.alert_sec and name not in v.alerted:
+            if name and v.focus_time >= self.alert_sec and name not in v.alerted:
                 v.alerted.add(name)
                 self.alerts.insert(0, {
                     "t": round(now, 2),
                     "person": v.id,
                     "object": name,
-                    "sec": round(now - v.cur_since, 1),
-                    "msg": f"#{v.id} 관람객이 '{name}'을(를) {now - v.cur_since:.0f}초째 집중 응시 중",
+                    "sec": round(v.focus_time, 1),
+                    "msg": f"#{v.id} 관람객이 '{name}'을(를) {v.focus_time:.0f}초째 집중 응시 중",
                 })
                 self.alerts = self.alerts[:8]
 
@@ -469,8 +507,9 @@ class MultiPersonTracker:
                 "ang_vel": round(float(v.ang_vel), 1),
                 "jitter_deg": round(float(v.jitter_deg), 2),
                 "gaze_state": v.gaze_state,
-                "looking_at": v.cur,
-                "cur_sec": round(max(0.0, now - v.cur_since), 1) if v.cur else 0.0,
+                "looking_at": name,
+                "calibrated": v.mapping is not None,
+                "cur_sec": round(v.focus_time, 1) if name else 0.0,
                 "dwell": {k: round(val, 1) for k, val in v.dwell.items()},
                 "seq": list(v.seq[-12:]),
                 "best_cam": v.best_cam,
@@ -480,7 +519,7 @@ class MultiPersonTracker:
         return {
             "t": round(now, 3),
             "people": people_out,
-            "active_count": len(people_out),
+            "active_count": len(matched_v),
             "total_visitors": self.total_visitors,
             "totals": {k: round(val, 1) for k, val in self.totals.items()},
             "unique_counts": dict(self.unique_counts),
@@ -542,6 +581,7 @@ class _CamGrabber:
         self.cap = open_cam_capture(idx, max_w, max_h)
         self.ok = self.cap is not None
         self.frame: np.ndarray | None = None
+        self.seq = 0
         self._stop = False
         self._thread: threading.Thread | None = None
 
@@ -558,6 +598,7 @@ class _CamGrabber:
                     nh = int(f.shape[0] * self.max_w / f.shape[1])
                     f = cv2.resize(f, (self.max_w, nh), interpolation=cv2.INTER_AREA)
                 self.frame = f
+                self.seq += 1
             else:
                 time.sleep(0.01)
 
@@ -591,8 +632,8 @@ class GazeService:
         self.latest_preview_jpg: bytes | None = None
         self.privacy_blur = False
         self._calib_job: dict | None = None
-        self._calib_bank: dict[str, list] = {}
         self._verify_job: dict | None = None
+        self._result = {}
         self.fps = 0.0
 
     def detector(self) -> L2CSDetector:
@@ -602,6 +643,10 @@ class GazeService:
 
     def configure_scene(self, zones: list[dict], cams_cfg: list[dict] | None = None, tol_deg: float = 12.0):
         self.tracker.set_objects(zones)
+        self.tracker.reset_stats()
+        self.latest_state = {"people": [], "totals": {}, "active_count": 0, "fps": 0.0}
+        self._calib_job = self._verify_job = None
+        self._result = {}
         self.tracker.tol_deg = tol_deg
         raw_cams = cams_cfg if cams_cfg is not None else [z for z in zones if str(z.get("name", "")).upper().startswith("CAM")]
         if raw_cams:
@@ -649,33 +694,49 @@ class GazeService:
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=1.5)
         self._thread = None
+        self.latest_preview_jpg = None
+        self._calib_job = self._verify_job = None
         for g in self.grabbers:
             g.stop()
         self.grabbers = []
+        self._result = {}
 
-    def start_calibration(self, kind: str, target_zone: str | None = None, duration: float = 2.0):
+    def set_tilt(self, pitch):
+        cam = self.cams[0]
+        self.cams[0] = Cam(cam.name, *cam.P, cam.yaw, pitch)
+        self.tracker.visitors.clear()
+        self._calib_job = self._verify_job = None
+        self._result = {}
+
+    def _job(self, kind, target, duration, person_id):
+        if self._calib_job or self._verify_job:
+            raise ValueError("진행 중인 측정이 끝난 뒤 시도하세요.")
+        if kind in ("zone", "verify") and not any(o["name"] == target for o in self.tracker.objects):
+            raise ValueError("측정할 포스터를 선택하세요.")
+        visible = [p for p in self.latest_state["people"] if p.get("visible")]
+        if person_id is None and visible:
+            person_id = min(visible, key=lambda p: p["pos_cm"][2])["id"]
+        if not any(p["id"] == person_id for p in visible):
+            raise ValueError("화면에 보이는 관람객을 선택하세요.")
+        start = time.time() + .8
+        self._result = {}
+        return dict(kind=kind, target=target, person=person_id, start=start,
+                    end=start + duration, samples=[], frames=0)
+
+    def start_calibration(self, kind, target_zone=None, duration=2., person_id=None):
         if kind == "reset":
+            self._calib_job = self._verify_job = None
+            self._result = {}
             self.calibs.clear()
-            self._calib_bank.clear()
+            for v in list(self.tracker.visitors.values()):
+                v.mapping = None
+                v.bank.clear()
+                v.r_hist.clear()
             return
-        self._calib_job = {
-            "kind": kind,
-            "target": target_zone,
-            "start": time.time() + 0.4,
-            "end": time.time() + 0.4 + duration,
-            "samples": [],
-            "done": False,
-            "msg": "",
-        }
+        self._calib_job = self._job(kind, target_zone, duration, person_id)
 
-    def start_verify(self, target_zone: str, duration: float = 3.0):
-        self._verify_job = {
-            "target": target_zone,
-            "start": time.time() + 0.4,
-            "end": time.time() + 0.4 + duration,
-            "samples": [],
-            "done": False,
-        }
+    def start_verify(self, target_zone, duration=3., person_id=None):
+        self._verify_job = self._job("verify", target_zone, duration, person_id)
 
     def process_frames(self, frames: list[np.ndarray], now: float | None = None, dt: float | None = None,
                        build_preview: bool = True) -> dict[str, Any]:
@@ -725,36 +786,27 @@ class GazeService:
         fused = fuse(obs, self.cams[:max(1, len(frames))], link_cm=55.0) if obs else []
         state = self.tracker.step(fused, self.cams[:max(1, len(frames))], now, dt=dt)
 
-        # 보정 처리 (가장 큰 얼굴 기준)
-        calib_msg = None
-        if self._calib_job and not self._calib_job["done"]:
-            job = self._calib_job
-            if now >= job["start"] and per_cam_dets and per_cam_dets[0]:
-                main_d = max(per_cam_dets[0], key=lambda x: x["face_px"])
-                job["samples"].append((main_d, per_cam_dets))
-            if now >= job["end"]:
-                job["done"] = True
-                calib_msg = self._finish_calib(job)
-
-        # 정확도 검증 처리
-        verify_res = None
-        if self._verify_job and not self._verify_job["done"]:
-            vj = self._verify_job
-            if now >= vj["start"] and state["people"]:
-                p0 = max(state["people"], key=lambda p: -p["pos_cm"][2])
-                vj["samples"].append(p0)
-            if now >= vj["end"]:
-                vj["done"] = True
-                verify_res = self._finish_verify(vj)
+        job = self._calib_job or self._verify_job
+        if job and now >= job["start"]:
+            v = self.tracker.visitors.get(job["person"])
+            if now < job["end"]:
+                job["frames"] += 1
+                if v and v.last_seen == now:
+                    job["samples"].append((v.H.copy(), v.base_ray.copy(), v.r.copy()))
+            else:
+                if job["kind"] == "verify":
+                    result = {"verify_result": self._finish_verify(job)}
+                    self._verify_job = None
+                else:
+                    result = {"calib_msg": self._finish_calib(job)}
+                    self._calib_job = None
+                self._result = dict(result, result_id=job["start"])
+        # 한 프레임에만 결과를 내보내면 WebSocket 전송 주기에 따라 누락된다.
+        state.update(self._result)
 
         state["fps"] = round(self.fps, 1)
         state["cams"] = [c.name for c in self.cams[:max(1, len(frames))]]
         state["device"] = "CUDA GPU" if det.use_cuda else "CPU"
-        if calib_msg:
-            state["calib_msg"] = calib_msg
-        if verify_res:
-            state["verify_result"] = verify_res
-
         if build_preview and frames and frames[0] is not None:
             self.latest_preview_jpg = self._render_preview(frames, per_cam_dets, state["people"])
 
@@ -763,72 +815,56 @@ class GazeService:
         return state
 
     def _finish_calib(self, job: dict) -> str:
-        samps = job["samples"]
-        if len(samps) < 5:
-            return "보정 실패: 얼굴이 충분히 잡히지 않았습니다."
-        kind = job["kind"]
-        if kind == "dist":
-            dists = [d["hl"][2] for d, _ in samps]
-            med_d = float(np.median(dists))
-            if med_d > 10:
-                self.face_cm = max(10.0, min(25.0, self.face_cm * (100.0 / med_d)))
-            return f"1m 거리 보정 완료 (얼굴 폭 기준 {self.face_cm:.1f}cm)"
-        if kind == "lens":
-            for ci, cam in enumerate(self.cams):
-                cs = [max(cd[ci], key=lambda x: x["face_px"]) for _, cd in samps if ci < len(cd) and cd[ci]]
-                if len(cs) < 5:
-                    continue
-                ty = [angles_of(-x["hl"])[0] - x["raw"][0] for x in cs]
-                tp = [angles_of(-x["hl"])[1] - x["raw"][1] for x in cs]
-                c = self.calibs.setdefault(cam.name, {"gy": 1.0, "by": 0.0, "gp": 1.0, "bp": 0.0})
-                c["by"] = float(np.median(ty))
-                c["bp"] = float(np.median(tp))
-            return "정면 렌즈 보정 완료"
-        if kind == "zone" and job.get("target"):
-            obj = next((o for o in self.tracker.objects if o["name"] == job["target"]), None)
-            if obj is None:
-                return "대상 구역을 찾을 수 없습니다."
-            for ci, cam in enumerate(self.cams):
-                cs = [max(cd[ci], key=lambda x: x["face_px"]) for _, cd in samps if ci < len(cd) and cd[ci]]
-                if len(cs) < 5:
-                    continue
-                loc_obj = {**obj}
-                p_loc = cam.to_local_point([obj["x"], obj["y"], obj["d"]])
-                loc_obj["x"], loc_obj["y"], loc_obj["d"] = float(p_loc[0]), float(p_loc[1]), float(p_loc[2])
-                bank = self._calib_bank.setdefault(cam.name, [])
-                bank.extend([(x["hl"], x["raw"][0], x["raw"][1], loc_obj) for x in cs])
-                bank[:] = bank[-240:]
-                m = fit_mapping(bank)
-                c = self.calibs.setdefault(cam.name, {"gy": 1.0, "by": 0.0, "gp": 1.0, "bp": 0.0})
-                c["gy"], c["by"], c["gp"], c["bp"] = m["gy"], m["by"], m["gp"], m["bp"]
-            return f"'{job['target']}' 보정 완료 (누적 다점 맞춤 적용)"
-        return "보정 완료"
+        v = self.tracker.visitors.get(job["person"])
+        rows = job["samples"]
+        if not v or len(rows) < max(5, job["frames"] * .65):
+            return "보정 실패 · 같은 관람객이 계속 보이도록 해주세요."
+        if job["kind"] == "dist":
+            dist = np.median([self.cams[0].to_local_point(h)[2] for h, _, _ in rows])
+            self.face_cm = float(np.clip(self.face_cm * 100 / max(dist, 10), 10, 25))
+            return f"1m 거리 보정 완료 · 기준 폭 {self.face_cm:.1f} cm"
+        if job["kind"] == "lens":
+            obj = dict(x=0, y=0, d=0, name="CAM0")
+            bank = []
+        else:
+            obj = next(o for o in self.tracker.objects if o["name"] == job["target"])
+            bank = [s for s in v.bank if s[3]["name"] != obj["name"]]
+        if angular_rms([r for _, r, _ in rows]) > 5:
+            return "보정 실패 · 한 지점을 바라보고 다시 시도하세요."
+        # 각 표적을 한 번씩 동일 가중치로 반영한다.
+        head = np.median([h for h, _, _ in rows], axis=0)
+        yaw, pitch = np.median([angles_of(r) for _, r, _ in rows], axis=0)
+        bank.append((head, yaw, pitch, obj))
+        mapping = fit_mapping(bank)
+        if max(abs(mapping["by"]), abs(mapping["bp"])) > 30:
+            return "보정 실패 · 방향과 선택한 대상을 확인하세요."
+        v.bank, v.mapping = bank, mapping
+        v.r_hist.clear()
+        v.cur = None
+        return f"관람객 #{v.id} 보정 완료 · 기준점 {len(bank)}개"
 
-    def _finish_verify(self, vj: dict) -> dict[str, Any]:
-        samps = vj["samples"]
-        target = vj["target"]
+    def _finish_verify(self, job):
+        rows, target = job["samples"], job["target"]
         obj = next((o for o in self.tracker.objects if o["name"] == target), None)
-        if not samps or obj is None:
-            return {"target": target, "ok": False, "msg": "검증 실패: 얼굴이 감지되지 않았습니다."}
-        hits = sum(1 for p in samps if p.get("looking_at") == target)
-        hit_rate = round(100.0 * hits / len(samps), 1)
-        errs = []
-        for p in samps:
-            head = np.array(p["pos_cm"], float)
-            ray = np.array(p["ray"], float)
-            _, ang, _ = hit_test_3d(head, ray, [obj], tol_deg=90.0)
-            errs.append(float(ang))
-        mean_err = round(float(np.mean(errs)), 1)
-        jitter = round(float(np.mean([p.get("jitter_deg", 0.0) for p in samps])), 2)
-        return {
-            "ok": True,
-            "target": target,
-            "n": len(samps),
-            "hit_rate": hit_rate,
-            "mean_err": mean_err,
-            "jitter_deg": jitter,
-            "msg": f"'{target}' 검증: 적중률 {hit_rate}% · 평균 오차 {mean_err}° · 흔들림 ±{jitter}°",
-        }
+        if not obj or len(rows) < max(5, job["frames"] * .65):
+            return dict(ok=False, target=target, msg="측정 실패 · 선택한 관람객이 충분히 보이지 않았어요.")
+
+        def metrics(column):
+            rays = [row[column] for row in rows]
+            hits = 0
+            errors = []
+            for (head, _, _), ray in zip(rows, rays):
+                hit, _, _ = hit_test_3d(head, ray, self.tracker.objects, tol_deg=0)
+                hits += hit is not None and hit["name"] == target
+                errors.append(angle_between(head, *angles_of(ray), obj))
+            return dict(hit_rate=round(100 * hits / len(rows), 1),
+                        mean_err=round(float(np.mean(errors)), 2),
+                        jitter_deg=round(angular_rms(rays), 2))
+
+        after = metrics(2)
+        return dict(ok=True, target=target, person=job["person"], n=len(rows), frames=job["frames"],
+                    before=metrics(1), **after,
+                    msg=f"#{job['person']} · {target} 적중률 {after['hit_rate']}%")
 
     def _render_preview(self, frames: list[np.ndarray], per_cam_dets: list[list[dict]], people: list[dict]) -> bytes:
         # 최대 2대까지 가로로 합쳐 깔끔한 프리뷰 JPEG 생성
@@ -894,8 +930,14 @@ class GazeService:
 
     def _loop(self):
         t0, n = time.time(), 0
+        last_seq = None
         while self.running:
-            frames = [g.frame.copy() if g.frame is not None else None for g in self.grabbers]
+            seq = tuple(g.seq for g in self.grabbers)
+            if seq == last_seq:
+                time.sleep(.003)
+                continue
+            last_seq = seq
+            frames = [g.frame for g in self.grabbers]
             if not any(f is not None for f in frames):
                 time.sleep(0.01)
                 continue
@@ -917,6 +959,7 @@ class GazeService:
 
         tmp_tracker = MultiPersonTracker(self.tracker.objects, tol_deg=self.tracker.tol_deg, alert_sec=self.tracker.alert_sec)
         saved_tracker = self.tracker
+        tmp_tracker.stabilize = saved_tracker.stabilize
         self.tracker = tmp_tracker
         frames_out = []
         idx = 0
@@ -936,6 +979,8 @@ class GazeService:
                         "t": round(t_sec, 2),
                         "people": st["people"],
                         "totals": st["totals"],
+                        "active_count": st["active_count"],
+                        "heat": [h for h in st["heatmap"] if h["t"] > t_sec - dt_step],
                     })
                     if progress_cb and total_f > 0:
                         progress_cb(min(1.0, idx / total_f))
@@ -946,7 +991,7 @@ class GazeService:
 
         return {
             "duration": round(duration or (frames_out[-1]["t"] + dt_step if frames_out else 1.0), 2),
-            "fps": round(sample_fps, 1),
+            "fps": round(v_fps / step, 1),
             "frames": frames_out,
             "summary": {
                 "totals": {k: round(v, 1) for k, v in tmp_tracker.totals.items()},
