@@ -22,7 +22,7 @@ plt.rcParams["axes.unicode_minus"] = False
 import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "common"))
-from geometry import fit_floor_plane, BoothFrame, summarize_object
+from geometry import fit_floor_plane, BoothFrame, summarize_object, summarize_poster
 import cv2
 LAYOUT_PATH = Path(__file__).resolve().parents[1] / "booth_layout.json"   # contracts/README.md 참고
 
@@ -103,9 +103,15 @@ def obj_points(st, mask):
     return p[np.abs(r - med) < 3.0 * 1.4826 * mad + 0.02]
 
 
-def summarize(st, mask):
+def summarize(st, mask, *, poster=False):
     p = obj_points(st, mask)
-    return summarize_object(st["frame"].to_v(p)) if len(p) else None
+    if not len(p):
+        return None
+    inner = st["frame"].to_v(p)
+    if poster:
+        full = st["frame"].to_v(st["pts"][mask & st["valid"]])
+        return summarize_poster(inner, full)
+    return summarize_object(inner)
 
 
 # ------------------------------------------------------------------ 위쪽(중력) 방향 찾기
@@ -281,7 +287,8 @@ def rebuild_frame(st):
         st["objects"] = new[:len(old)]
     for o in st["objects"]:
         if not str(o.get("kind", "")).startswith("구역"):
-            o.update(summarize(st, o["mask"]) or {})
+            poster = str(o.get("kind", "")).startswith("포스터")
+            o.update(summarize(st, o["mask"], poster=poster) or {})
         o.update(o.get("edits", {}))                          # 표에서 손으로 고친 값은 유지
 
 

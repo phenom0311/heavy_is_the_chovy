@@ -1,6 +1,7 @@
 """합성 장면으로 좌표 변환과 시선 판정을 검증한다.  실행: python test_geometry.py"""
 import numpy as np
-from geometry import fit_floor_plane, BoothFrame, summarize_object, ray_from_angles, angles_of, hit_test
+from geometry import (fit_floor_plane, BoothFrame, summarize_object, summarize_poster,
+                      ray_from_angles, angles_of, hit_test, hit_test_3d)
 
 rng = np.random.default_rng(1)
 
@@ -53,4 +54,15 @@ assert hit["name"] == "A"
 hit2, _ = hit_test(head + np.array([140, 0, 0]), ray_from_angles(yaw, pitch), objs)
 print("같은 각도·다른 위치 판정:", hit2["name"] if hit2 else "없음")
 assert hit2 is None or hit2["name"] != "A"
+# 회전된 포스터는 내부를 깎아도 원래 외곽까지 판정한다. 배경은 폭에 포함하지 않는다.
+u, v = np.meshgrid(np.linspace(-25, 25, 201), np.linspace(-50, 50, 301))
+angle = np.radians(25)
+surface = np.stack([u * np.cos(angle), v, -u * np.sin(angle)], axis=-1)
+full = np.vstack((surface.reshape(-1, 3), np.tile([90, 0, -90], (3000, 1))))
+poster = summarize_poster(surface[20:-20, 20:-20].reshape(-1, 3), full)
+assert abs(poster["w"] - 50) < 1 and abs(poster["h"] - 100) < 2
+assert abs(poster["yaw"] - 25) < .1
+eye = np.array([0., 0., 160.])
+assert hit_test_3d(eye, surface[150, 196] - eye, [poster], tol_deg=0)[0] is poster
+assert hit_test_3d(eye, surface[150, 200] * 1.1 - eye, [poster], tol_deg=0)[0] is None
 print("모든 검사 통과")

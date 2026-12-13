@@ -140,6 +140,34 @@ def _poster_axes(o):
     return center, right, up, normal
 
 
+def summarize_poster(interior_v, full_v):
+    """세로 포스터의 방향은 안쪽 점으로, 크기는 같은 평면에 있는 전체 마스크로 측정한다."""
+    inner = interior_v[np.isfinite(interior_v).all(axis=1)]
+    result = summarize_object(inner)
+    if not result:
+        return None
+    q1, q3 = np.percentile(inner[:, 0], [25, 75])
+    left = np.median(inner[inner[:, 0] <= q1], axis=0)
+    right = np.median(inner[inner[:, 0] >= q3], axis=0)
+    dx, _, dd = right - left
+    if dx < 1:
+        return result
+    yaw = math.degrees(math.atan2(-dd, dx))
+    center, axis, up, normal = _poster_axes(dict(result, yaw=yaw))
+    offset = np.median((inner - center) @ normal)
+    spread = np.median(np.abs((inner - center) @ normal - offset))
+    points = full_v[np.isfinite(full_v).all(axis=1)] - center
+    points = points[np.abs(points @ normal - offset) <= max(1.5, 4.5 * spread)]
+    if len(points) < 20:
+        return result
+    lo, hi = np.percentile(np.column_stack((points @ axis, points @ up)), [.5, 99.5], axis=0)
+    mid = (hi + lo) / 2
+    x, y, d = center + mid[0] * axis + mid[1] * up + offset * normal
+    width, height = hi - lo
+    return dict(result, x=float(x), y=float(y), d=float(d), yaw=yaw,
+                w=float(width), h=float(height))
+
+
 def hit_test_3d(head_v, ray, objects, tol_deg=12.0, current_name=None, hyst_deg=2.5):
     """실제 3D 직사각형 포스터 면(w x h, 선택 yaw)과 시선 광선의 교점을 계산해 판정한다.
     반환: (best_obj | None, best_edge_ang_deg, hit_point_3d | None)

@@ -277,7 +277,7 @@ def _add_sam_poster(st: dict, x: int, y: int) -> dict:
             break
     if best_m is None:
         best_m = masks[int(np.argmax(scores))].astype(bool)
-    s = A().summarize(st, best_m)
+    s = A().summarize(st, best_m, poster=True)
     if s is None:
         raise ValueError("선택한 영역의 3D 깊이를 얻지 못했습니다. 조금 다른 곳을 눌러주세요.")
     n = sum(1 for o in st["objects"] if o.get("kind") != "카메라") + 1
@@ -293,7 +293,7 @@ def _add_box_poster(st: dict, x0: int, y0: int, x1: int, y1: int) -> dict:
         raise ValueError("박스를 조금 더 크게 드래그해주세요.")
     m = np.zeros((H, W), dtype=bool)
     m[ya:yb, xa:xb] = True
-    s = A().summarize(st, m)
+    s = A().summarize(st, m, poster=True)
     if s is None:
         raise ValueError("드래그한 영역의 3D 깊이 점이 부족합니다.")
     n = sum(1 for o in st["objects"] if o.get("kind") != "카메라") + 1
@@ -467,7 +467,7 @@ async def scan_auto_posters(fast: bool = True):
                 nrm /= np.linalg.norm(nrm) + 1e-9
                 if abs(float(nrm @ fr.up)) > 0.62:
                     continue
-            s = A().summarize(st, mask)
+            s = A().summarize(st, mask, poster=True)
             if s is None:
                 continue
             if abs(s["d"]) > 160 or abs(s["x"]) > 380 or not (-140 <= s["y"] <= 180):
