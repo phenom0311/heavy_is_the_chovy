@@ -152,7 +152,11 @@ async function loadScenes() {
 }
 
 async function loadSamples() {
-  state.samples = await fetch('/samples/index.json', { cache: 'no-store' }).then(r => r.ok ? r.json() : []).catch(() => []);
+  const [samples, notes]=await Promise.all([
+    fetch('/samples/index.json',{cache:'no-store'}).then(r=>r.ok?r.json():[]).catch(()=>[]),
+    fetch('/sample_notes.json',{cache:'no-store'}).then(r=>r.ok?r.json():{}).catch(()=>({})),
+  ]);
+  state.samples=samples.map(s=>({...s,review:notes[s.file]}));
 }
 
 function renderSamples() {
@@ -521,6 +525,7 @@ function inspectSample(chosen){
       $('#streamProgress').max=info.total;
       $('#streamBands').replaceChildren();
       $('#streamKey').hidden=true;
+      $('#streamKey').textContent='연속 응시 추정 · 누적 시간에서 제외';
       $('#streamProgress').value=0;
       $('#streamMeter').hidden=false;
       $('#streamTime').textContent='0:00';
@@ -671,6 +676,13 @@ function drawStreamBand(info,d){
   }
   info.last=d.frame;
   info.name=name;
+  const shift=singleTrack()?.shifts.at(-1);
+  if(shift && shift!==info.shift) {
+    track.insertAdjacentHTML('beforeend',movementBand(shift,info.total/info.source_fps));
+    info.shift=shift;
+    $('#streamKey').hidden=false;
+    $('#streamKey').textContent='빗금은 연속 추정 · 화살표는 이동 후보 · 누적 시간에서 제외';
+  }
   const gap=singleTrack()?.estimates.at(-1);
   if(gap && gap!==info.gap){
     track.insertAdjacentHTML('beforeend',estimateBand(gap,info.total/info.source_fps));
@@ -698,11 +710,21 @@ function drawTimeline(data) {
   }).join('');
   const gaps=singleTrack()?.estimates||[];
   tl.insertAdjacentHTML('beforeend',gaps.map(g=>estimateBand(g,D)).join(''));
-  $('#gapKey').hidden=!gaps.length;
+  const shifts=singleTrack()?.shifts||[];
+  tl.insertAdjacentHTML('beforeend',shifts.map(g=>movementBand(g,D)).join(''));
+  $('#gapKey').hidden=!gaps.length && !shifts.length;
+  $('#gapKey').textContent=shifts.length ? '빗금은 연속 응시 추정, 화살표는 이동 후보입니다. 누적 시간에서 제외합니다.' :
+    '빗금은 연속 응시 추정 구간입니다. 누적 시간에서 제외합니다.';
+}
+
+function movementBand(g,duration){
+  const label=(g.to-g.from)/duration>.06 ? '<em>→ '+escape(g.toward)+'?</em>' : '';
+  return `<i class="motion-band" style="left:${g.from/duration*100}%;width:${(g.to-g.from)/duration*100}%">${label}</i>`;
 }
 
 function estimateBand(g,duration){
-  return `<i class="estimated" style="--ink:${zoneByName(g.name)?.color||'#73736b'};left:${g.from/duration*100}%;width:${(g.to-g.from)/duration*100}%"></i>`;
+  const label=(g.to-g.from)/duration>.06 ? '<em>'+escape(g.name)+'</em>' : '';
+  return `<i class="estimated" style="--ink:${zoneByName(g.name)?.color||'#73736b'};left:${g.from/duration*100}%;width:${(g.to-g.from)/duration*100}%">${label}</i>`;
 }
 
 const player=$('#vid');
@@ -1216,24 +1238,30 @@ function renderDashboard() {
   viewer.selectedId=sp?.id;
   const gap=edgeEvidence(sp);
   updateBoardMap(sp,gap);
+  const at=state.videoData ? state.frameIndex/state.videoData.fps : null;
+  const span=sp && state.visits?.continuation(sp.id,at);
+  const shift=sp && state.visits?.movement(sp.id,at);
   const z=zoneByName(sp?.looking_at);
   const focus=$('#focus');
-  const focusKey=[sp?.id,z?.name,z?.kind,gap?.name,sp?.gaze_state,state.src,state.file].join('|');
+  const focusKey=[sp?.id,z?.name,z?.kind,gap?.name,span?.name,span?.pending,shift?.toward,sp?.gaze_state,state.src,state.file].join('|');
   if(focus.dataset.key!==focusKey || !focus.querySelector('.readout')){
     focus.dataset.key=focusKey;
-    const label=gap ? (state.videoData ? '포스터 '+gap.name+' 연속 추정' : '경계 이탈') :
+    const label=shift ? shift.toward+'번 방향 이동' : span ? '포스터 '+span.name+(span.pending?' 유지 후보':' 연속 추정') :
       z ? (state.scene.board ? '포스터 '+z.name : z.name) : sp ? (sp.gaze_state==='SACCADE'?'이동 중':'구역 밖') : '대기 중';
-    focus.innerHTML='<div class="readout"><div><div class="who">'+(sp?'관람객 '+String(sp.id).padStart(2,'0')+'의 시선':'현재 시선')+(z?' · '+escape(categoryOf(z,state.scene)):'')+'</div>'+
-      '<strong class="'+(gap && state.videoData?'boundary':'')+'">'+escape(label)+'</strong>'+
+    focus.innerHTML='<div class="readout"><div><div class="who">'+(sp?'관람객 '+String(sp.id).padStart(2,'0')+'의 시선':'현재 시선')+(z && !state.scene.board?' · '+escape(categoryOf(z,state.scene)):'')+'</div>'+
+      '<strong class="'+(span || shift?'boundary':'')+'">'+escape(label)+'</strong>'+
       '<div class="duration"></div><div class="detail"></div></div>'+(z?.img && !state.scene.board?'<img src="'+z.img+'" alt="">':'')+'</div>';
   }
   const duration=focus.querySelector('.duration');
-  const seconds=z?(sp.cur_sec||0).toFixed(1):'';
+  const elapsed=span && (at==null ? span.end : at+1/state.videoData.fps)-span.start;
+  const seconds=shift ? '' : span ? Math.max(0,elapsed).toFixed(1) : z?(sp.cur_sec||0).toFixed(1):'';
   if(duration.dataset.time!==seconds){
     duration.dataset.time=seconds;
     duration.innerHTML=seconds?seconds+'<small>초</small>':'';
   }
-  focus.querySelector('.detail').textContent=sp ? '추정 거리 '+Math.round(Math.hypot(...sp.pos_cm))+' cm'+
+  focus.querySelector('.detail').textContent=shift ? (z?'직접 판정 '+z.name+'번':'교점 이동 감지')+' · '+shift.toward+'번 응시 미확인' : span
+    ? (span.pending?'같은 영역에 다시 잡히면 연속 여부를 확인합니다.':'경계 밖 추정 시간을 포함한 길이입니다.')
+    : sp ? '추정 거리 '+Math.round(Math.hypot(...sp.pos_cm))+' cm'+
     (sp.jitter_deg!=null?'   ·   지터 '+sp.jitter_deg.toFixed(2)+'°':'')+(sp.calibrated?'   ·   보정됨':''):'';
   const totals=st.totals||{};
   const areas=products();
@@ -1279,25 +1307,29 @@ function renderDashboard() {
 /* ───────── 통계 리포트 ───────── */
 function renderEvidence(track){
   const panel=$('#continuity');
-  panel.hidden=!track.estimates.length;
+  panel.hidden=!track.estimates.length && !track.shifts.length;
   if(panel.hidden) return;
-  const dwell=state.journeys.get(track.id)?.dwell||{};
-  panel.innerHTML=track.estimates.map(g=>{
-    const when=g.from.toFixed(2)+'–'+g.to.toFixed(2)+'초';
-    return '<div class="evidence">'+chip(g.name)+'<span>누적 응시 <b>'+(dwell[g.name]||0).toFixed(1)+
-      '초</b></span><span class="gap-label">연속 응시 추정 <b>'+(g.to-g.from).toFixed(1)+
-      '초</b></span><span>'+when+' · 경계 이탈 최대 '+g.maxError.toFixed(1)+'°</span></div>';
-  }).join('')+'<p class="note">바깥쪽 경계를 벗어났다가 같은 포스터에 돌아온 구간입니다. 추정 시간은 응시 시간·순위·검증에서 제외했습니다.</p>';
+  panel.innerHTML=track.spans.map(span=>{
+    const total=span.end-span.start;
+    const when=span.start.toFixed(2)+'–'+span.end.toFixed(2)+'초';
+    return '<div class="evidence">'+chip(span.name)+'<span>연속 응시 추정 <b>'+total.toFixed(2)+
+      '초</b></span><span>영역 안 <b>'+Math.max(0,total-span.estimated).toFixed(2)+
+      '초</b></span><span class="gap-label">경계 밖 <b>'+span.estimated.toFixed(2)+
+      '초</b></span><span>'+when+' · 최대 이탈 '+span.maxError.toFixed(1)+'°</span></div>';
+  }).join('')+track.shifts.map(s=>
+    '<div class="evidence">'+chip(s.name)+'<span>→ '+escape(s.toward)+'번 방향으로 교점 이동 <b>'+s.travel.toFixed(1)+
+    'cm</b></span><span>'+escape(s.toward)+'번 응시 미확인</span><span>'+s.from.toFixed(2)+'–'+s.to.toFixed(2)+'초 · 이동 후보 구간</span></div>'
+  ).join('')+'<p class="note">경계 밖 고정 구간은 연속 응시로 추정하되, 교점이 옆 영역 쪽으로 크게 이동하면 분리합니다. 추정 시간과 이동 후보는 순위·누적 응시·정확도 계산에서 제외합니다.</p>';
   if(state.videoData){
     const button=document.createElement('button');
     button.id='reviewGap';
     button.className='mini';
-    button.textContent='경계 이탈 구간 보기 ↗';
+    button.textContent=track.shifts.length?'이동 후보 구간 보기 ↗':'연속 응시 구간 보기 ↗';
     button.onclick=()=>{
-      const g=track.estimates[0];
+      const g=track.shifts[0] || track.spans[0];
       $('#tabs [data-page="radar"]').click();
       player.pause();
-      player.currentTime=(g.from+g.to)/2;
+      player.currentTime=g.from!=null ? (g.from+g.to)/2 : (g.start+g.end)/2;
       state._jump=true;
     };
     panel.append(button);
@@ -1371,7 +1403,8 @@ function renderReport() {
   $('.verify-panel').hidden=!state.running && (state.src!=='server_cam' || !state.verifyHistory.length);
   const checked=state.inspectionResult;
   const track=singleTrack();
-  const reference=state.samples.find(s=>s.file===state.referenceFile)?.truth;
+  const sample=state.samples.find(s=>s.file===state.referenceFile);
+  const reference=sample?.truth;
   const seq=track ? state.visits.sequence(track.id) : [];
   $('#orderCheck').hidden=!track || !!demo;
   if(!$('#orderCheck').hidden){
@@ -1380,6 +1413,8 @@ function renderReport() {
     $('#orderExpected').textContent=reference?.join(' → ') || '';
     $('#orderObserved').textContent=seq.join(' → ') || '아직 0.3초 이상 이어진 응시가 없습니다.';
     $('#referenceNote').hidden=!reference;
+    $('#sampleReview').hidden=!sample?.review;
+    $('#sampleReview strong').textContent=sample?.review || '';
     renderEvidence(track);
   }
   $('#reportTitle').textContent=checked?'실시간 영상 검사':demo?'가상 관람객 기록':state.videoData?'영상 관람 기록':'관람 기록';

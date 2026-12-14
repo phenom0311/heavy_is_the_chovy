@@ -382,9 +382,10 @@
     <section class="report-pane" id="orderCheck" hidden>
       <div class="sec-h"><h3 id="reportCoverage"></h3><span class="sub">영역 안에서 0.3초 이상</span></div>
       <div class="compare-row"><span>확인된 순서</span><strong id="orderObserved"></strong></div>
-      <div class="compare-row"><span>샘플 기록 순서</span><strong id="orderExpected"></strong></div>
+      <div class="compare-row" id="sampleReview" hidden><span>촬영자 메모</span><strong></strong></div>
+      <div class="compare-row"><span>촬영 순서</span><strong id="orderExpected"></strong></div>
       <div id="continuity" hidden></div>
-      <p class="note" id="referenceNote">샘플에는 순서만 기록돼 있어 프레임별 적중률을 계산할 수 없습니다.</p>
+      <p class="note" id="referenceNote">촬영 순서는 비교에만 사용합니다. 실제 전환 시각이 없어 프레임별 적중률을 계산할 수 없습니다.</p>
     </section>
 
     <section class="report-pane">
