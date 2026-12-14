@@ -762,6 +762,7 @@ async def system_info():
         "gpu_name": gpu_name,
         "l2cs_weights": weights_ok,
         "gaze_running": g.running,
+        "side_profile": g.side_profile is not None,
         "cam_ids": g.cam_ids,
         "device": "CUDA GPU" if has_gpu else "CPU",
     }
@@ -810,6 +811,7 @@ async def gaze_start(p: dict):
         G().set_tilt(float(np.clip(p["pitch"], -45, 45)))
     G().tracker.stabilize = p.get("stabilize", True)
     G().side_assist = bool(p.get("side_assist", False))
+    G().use_side_profile = bool(p.get("use_side_profile", True))
     try:
         det = await run_in_threadpool(G().detector)
         det.precise = bool(p.get("precise", det.use_cuda))
@@ -905,6 +907,7 @@ async def gaze_analyze_video(
     sample_key: str = Form(""),
     full_rate: bool = Form(False),
     side_assist: bool = Form(False),
+    use_side_profile: bool = Form(True),
     tol: float = Form(0.0),
     flip_x: bool = Form(False),
     file: UploadFile | None = File(None),
@@ -922,6 +925,7 @@ async def gaze_analyze_video(
             g.configure_scene(sc.get("zones", []), sc.get("cams"), tol_deg=tol)
     g.flips = [(flip_x, False)]
     g.side_assist = side_assist
+    g.use_side_profile = use_side_profile
     g.calibs.clear()
 
     if file is not None:
@@ -938,7 +942,8 @@ async def gaze_analyze_video(
             raise HTTPException(404, f"샘플 영상을 찾을 수 없습니다: {sample_key}")
         async with _sample_lock:
             g._detector = await run_in_threadpool(G().detector)
-            key = (vp.name, vp.stat().st_mtime_ns, scene_stamp, tol, flip_x, full_rate, side_assist, g._detector.precise)
+            key = (vp.name, vp.stat().st_mtime_ns, scene_stamp, tol, flip_x, full_rate, side_assist,
+                   g.side_profile if use_side_profile else None, g._detector.precise)
             if key not in _sample_results:
                 result = await run_in_threadpool(g.analyze_video_file, vp, 30.0 if full_rate else 8.0)
                 if len(_sample_results) >= 2:
@@ -956,7 +961,7 @@ def _sample_frame_index(elapsed, fps, next_frame, total):
 
 @app.websocket("/ws/gaze/sample/{sample_key}")
 async def stream_sample(ws: WebSocket, sample_key: str, tol: float = 0, flip_x: bool = False,
-                        side_assist: bool = False):
+                        side_assist: bool = False, use_side_profile: bool = True):
     """원본 속도 입력으로 실시간 경로를 측정한다. 결과 캐시와 정답 순서는 참조하지 않는다."""
     await ws.accept()
     index = SAMPLES / "index.json"
@@ -984,6 +989,7 @@ async def stream_sample(ws: WebSocket, sample_key: str, tol: float = 0, flip_x: 
             service.flips = [(flip_x, False)]
             service.privacy_blur = True
             service.side_assist = side_assist
+            service.use_side_profile = use_side_profile
             service._detector = await run_in_threadpool(G().detector)
             # 첫 추론의 커널 초기화 시간은 분리한다. 트래커에 첫 프레임을 미리 넣지 않는다.
             ok, first = cap.read()

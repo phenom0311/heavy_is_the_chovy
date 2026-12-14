@@ -86,6 +86,8 @@ async function loadSystem() {
     const sys = await fetch('/api/system').then(r => r.json());
     const pill = $('#sysPill');
     $('#preciseChk').checked = sys.cuda;
+    $('#sideProfileRow').hidden=!sys.side_profile;
+    $('#sideAssist').onchange=()=>{ $('#sideFit').disabled=!$('#sideAssist').checked; };
     if (sys.cuda) {
       pill.textContent = `${sys.gpu_name || 'CUDA GPU'} · ON`;
       pill.classList.remove('cpu');
@@ -442,6 +444,7 @@ async function startServerCam() {
         precise: $('#preciseChk').checked,
         stabilize: $('#stableChk').checked,
         side_assist: $('#sideAssist').checked,
+        use_side_profile: $('#sideFit').checked,
         tol: +$('#tolSlider').value,
         privacy_blur: $('#blurChk').checked,
         flips: cams.map(() => ({ x: $('#flipChk').checked, y: false })),
@@ -496,7 +499,7 @@ function endInspection(){
 }
 function inspectSample(chosen){
   const query=new URLSearchParams({tol:$('#tolSlider').value,flip_x:$('#flipChk').checked,
-    side_assist:$('#sideAssist').checked});
+    side_assist:$('#sideAssist').checked,use_side_profile:$('#sideFit').checked});
   const url=new URL('/ws/gaze/sample/'+encodeURIComponent(chosen.file),location.href);
   url.protocol=location.protocol==='https:'?'wss:':'ws:';
   url.search=query;
@@ -588,6 +591,7 @@ async function analyzeVideo() {
   setBusy(true);
   const fd = new FormData();
   fd.append('side_assist',String($('#sideAssist').checked));
+  fd.append('use_side_profile',String($('#sideFit').checked));
   if(chosen) fd.append('full_rate','true');
   fd.append('scene_file', state.file || '');
   fd.append('tol', String($('#tolSlider').value));

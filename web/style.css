@@ -65,7 +65,7 @@ button.accent:hover{background:#383833}
 .stream-meter{display:flex;align-items:center;justify-content:space-between;gap:20px;
   border-top:1px solid var(--line);padding:14px 3%;font-size:13px;font-variant-numeric:tabular-nums;background:var(--panel)}
 .compare-row{display:flex;align-items:baseline;gap:12px;padding:11px 0;border-top:1px solid var(--line)}
-.compare-row span{width:110px;color:var(--mut)}
+.compare-row span{flex:0 0 110px;color:var(--mut)}
 .compare-row strong{font-size:18px;word-spacing:.3em}
 .stream-meter{flex-wrap:wrap;row-gap:6px}
 .stream-track{flex:1;min-width:105px}
@@ -446,6 +446,7 @@ input[type=checkbox],input[type=range]{accent-color:var(--acc);margin:0;min-heig
   .stream-track{order:-1;flex:0 0 100%}
   #streamKey{font-size:11px}
   .stream-meter .mini{padding:4px;font-size:11px}
+  .compare-row span{flex-basis:86px}
   .compare-row strong{font-size:15px;word-spacing:0}
   #videoGroup{display:grid;grid-template-columns:1.35fr 1fr}
   .stage-caption{gap:4px;max-width:96%}

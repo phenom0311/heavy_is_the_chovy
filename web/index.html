@@ -61,9 +61,10 @@
           <div class="pop-row"><label class="chk"><input type="checkbox" id="preciseChk" checked> 고해상도 추론</label>
             <label class="chk"><input type="checkbox" id="stableChk" checked> 시선 안정화</label></div>
           <label class="chk"><input type="checkbox" id="sideAssist" checked> 측면 머리 방향 보조 (실험)</label>
+          <label class="chk" id="sideProfileRow" hidden><input type="checkbox" id="sideFit" checked> 측면 각도 보정 적용</label>
           <label class="chk"><input type="checkbox" id="anonymous" checked> 단일 시선 표식</label>
           <label class="chk"><input type="checkbox" id="toneChk" checked> 보정·검증 안내음</label>
-          <p class="note">0°에서는 시선이 영역 안에 닿을 때만 집계합니다. 측면 보조는 고개와 눈이 같은 쪽을 향할 때 머리 방향을 최대 90% 반영합니다. 추론 옵션은 다음 시작부터 적용됩니다.</p>
+          <p class="note">0°에서는 시선이 영역 안에 닿을 때만 집계합니다. 측면 보조는 고개와 눈이 같은 쪽을 향할 때 작동합니다. 측면 각도 보정은 로컬 영상으로 구한 배율과 편향을 적용합니다. 추론 옵션은 다음 시작부터 적용됩니다.</p>
           <div class="pop-row view-tools">
             <label class="chk"><input type="checkbox" id="cloudChk" checked> 스캔 공간</label>
             <label class="chk"><input type="checkbox" id="heatChk" checked> 히트맵</label>
