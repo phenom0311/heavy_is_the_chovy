@@ -1,0 +1,7 @@
+{
+  "description": "Approximate stable intervals in seconds for offline experiments only. Order comes from the operator. Boundaries are estimates from the signal, not frame annotations.",
+  "clips": {
+    "board2z_12.mp4": [[0.4, 3.7], [5.3, 8.7]],
+    "board4z_13243.mp4": [[0.4, 2.6], [3.9, 6.1], [7.2, 11.5], [12.9, 14.0], [15.2, 15.95]]
+  }
+}

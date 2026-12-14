@@ -1,4 +1,6 @@
 """GPU와 웹캠 없이 교차, 가림, 개인별 보정 및 검증을 재현한다."""
+from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import Mock, patch
 import numpy as np
@@ -6,6 +8,7 @@ import numpy as np
 from engine import GazeService, MultiPersonTracker, angular_rms, _CamGrabber, gaze_local_angles
 from geometry import ray_from_angles
 from multiview import Cam
+from side_profile import SideProfile, fit_side_profile
 
 ZONE = dict(name="A", x=0, y=0, d=0, w=30, h=40)
 
@@ -37,6 +40,51 @@ class TrackingTests(unittest.TestCase):
                                      head_pitch=0, side_assist=True)
             self.assertTrue(30 < y*sign < 60)
             self.assertTrue(0 < p < 10)
+
+    def test_fit_side_angles_only_uses_valid_side_pairs(self):
+        labels = [(50, 30), (-60, -36)]
+        model = fit_side_profile(labels)
+        self.assertEqual(model, fit_side_profile(labels + [(10, 5), (43, -40), (95, 12)]))
+        with self.assertRaises(ValueError):
+            fit_side_profile([(60, -30), (22, 20)])
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "profile.json"
+            self.assertIsNone(SideProfile.load(path))
+            model.save(path)
+            self.assertEqual(SideProfile.load(path), model)
+            path.write_text('{"gain": 0.8, "offset": -100}', encoding='utf8')
+            self.assertIsNone(SideProfile.load(path))
+
+    def test_profile_preserves_eye_motion_and_front_views(self):
+        profile = fit_side_profile([(50, 30), (-60, -36)])
+        def estimate(gaze, head, enabled=True, model=profile):
+            return gaze_local_angles(np.radians(gaze), 0, head_yaw=head, head_pitch=0,
+                                     side_assist=enabled, side_profile=model)[0]
+
+        for gaze, head in [(0, 40), (30, 10), (50, -35), (50, None), (50, 80)]:
+            self.assertEqual(estimate(gaze, head), estimate(gaze, head, model=None))
+        self.assertEqual(estimate(50, 40, False), estimate(50, 40, False, None))
+        values = [estimate(i, 40) for i in range(75)]
+        self.assertTrue(np.all(np.diff(values)>0))
+        self.assertAlmostEqual(estimate(-50, -40), -estimate(50, 40))
+        self.assertLess(estimate(50, 40), estimate(50, 40, model=None))
+
+    def test_same_profile_tracks_different_targets_in_both_directions(self):
+        # Fixed head, moving eyes, arbitrary targets. No time or zone identifiers reach the mapping.
+        model = fit_side_profile([(50, 30), (-65, -40)])
+        for sign in (-1, 1):
+            for order in [(0, 1), (1, 0)]:
+                zones = [dict(ZONE, x=sign*x, w=14, name=label)
+                         for x, label in [(35, "inner"), (58, "outer")]]
+                tracker = MultiPersonTracker(zones, tol_deg=0)
+                for phase, index in enumerate(order):
+                    raw = sign * [40, 52][index]
+                    yaw, pitch = gaze_local_angles(np.radians(raw), 0, head_yaw=sign*40,
+                                                   head_pitch=0, side_assist=True, side_profile=model)
+                    for frame in range(45):
+                        person = observation(0, yaw=yaw, depth=100)
+                        state = tracker.step([person], [], (45*phase+frame)/30)
+                    self.assertEqual(state["people"][0]["looking_at"], zones[index]["name"])
 
     def test_jitter_ignores_ray_length(self):
         ray = np.array([.05, 0, -.99])

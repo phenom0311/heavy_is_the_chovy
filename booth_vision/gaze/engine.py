@@ -31,6 +31,10 @@ if str(COMMON) not in sys.path:
 from geometry import angles_of, hit_test_3d, ray_from_angles
 from gaze_calib import angle_between, apply_mapping, fit_mapping
 from multiview import Cam, cams_from_layout, fuse
+if __package__:
+    from .side_profile import SideProfile
+else:
+    from side_profile import SideProfile
 
 BV = Path(__file__).resolve().parents[1]
 ROOT = BV.parent
@@ -283,7 +287,8 @@ def estimate_head_local(box: np.ndarray, W: int, H: int, fx: float, face_cm: flo
 
 
 def gaze_local_angles(p0: float, p1: float, flip_x: bool = False, flip_y: bool = False,
-                      head_yaw: float | None = None, head_pitch: float | None = None, side_assist: bool = False) -> tuple[float, float]:
+                      head_yaw: float | None = None, head_pitch: float | None = None, side_assist: bool = False,
+                      side_profile: SideProfile | None = None) -> tuple[float, float]:
     """극단적인 측면에서만 선택적으로 같은 방향의 머리 자세를 보조 신호로 쓴다."""
     dx = -math.sin(p0) * math.cos(p1)
     dy = -math.sin(p1)
@@ -291,6 +296,7 @@ def gaze_local_angles(p0: float, p1: float, flip_x: bool = False, flip_y: bool =
     sx = 1.0 if flip_x else -1.0
     sy = 1.0 if flip_y else -1.0
     gy, gp = angles_of(np.array([sx * dx, sy * dy, dz], float))
+    raw_yaw = gy
     if (side_assist and head_yaw is not None and head_pitch is not None
             and 15 <= abs(head_yaw) <= 75 and abs(head_pitch) <= 45
             and gy * head_yaw > 0 and abs(gy) > 35):
@@ -301,6 +307,9 @@ def gaze_local_angles(p0: float, p1: float, flip_x: bool = False, flip_y: bool =
     elif head_yaw is not None and abs(gy) > 52.0:
         w = min(0.45, (abs(gy) - 52.0) / 40.0)
         gy = (1.0 - w) * gy + w * head_yaw
+    if (side_assist and side_profile is not None and head_yaw is not None
+            and head_pitch is not None and abs(head_pitch) <= 45):
+        gy = side_profile.correct(raw_yaw, head_yaw, gy)
     return gy, gp
 
 
@@ -692,6 +701,8 @@ class GazeService:
         self.flips: list[tuple[bool, bool]] = [(False, False)]
         self.face_cm: float = 16.0
         self.side_assist = False
+        self.side_profile = SideProfile.load()
+        self.use_side_profile = True
         self.calibs: dict[str, dict[str, float]] = {}
         self.grabbers: list[_CamGrabber] = []
         self.cam_ids: list[int] = []
@@ -838,7 +849,8 @@ class GazeService:
                     d["box"], d.get("landmarks"), W_img, H_img, fx, self.face_cm, fx_flag, fy_flag
                 )
                 yl, pl = gaze_local_angles(d["p0"], d["p1"], fx_flag, fy_flag, head_yaw=hy, head_pitch=hp,
-                                           side_assist=self.side_assist)
+                                           side_assist=self.side_assist,
+                                           side_profile=self.side_profile if self.use_side_profile else None)
                 Y, P = apply_mapping(cal, yl, pl)
                 Hb, rb = cam.to_booth(hl, Y, P)
                 head_dir = None
