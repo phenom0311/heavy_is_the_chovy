@@ -17,6 +17,7 @@ import re
 import shutil
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -47,6 +48,7 @@ import area_labels
 import area_tools
 from capture_views import select_views
 import interest_areas
+import multiview_worker as multiview
 from board_scene import load_scene
 
 _A = None
@@ -226,27 +228,67 @@ def view(st: dict, extra: dict | None = None) -> dict:
 
 # ================================================================== 1. 공간 스캔 API
 _scan_lock = asyncio.Lock()
+_scan_progress = None
+
+
+class ScanProgress:
+    def __init__(self, job):
+        self.job = job
+        self.quick = threading.Event()
+        self.status = {}
+        self.report("prepare", "공간 분석 준비 중")
+
+    def report(self, stage, message=None, **details):
+        # Publish a complete snapshot for the event loop from the inference thread.
+        self.status = {**self.status, "stage": stage, "message": message or multiview.STAGES[stage],
+                       "can_quick": stage in multiview.STAGES, **details}
+
+
+@app.get("/api/scan/progress/{job}")
+async def scan_progress(job: str):
+    current = _scan_progress
+    status = current.status if current and current.job == job else {"stage": "waiting"}
+    return JSONResponse(status, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/scan/quick/{job}")
+async def scan_quick(job: str):
+    current = _scan_progress
+    if not current or current.job != job or not current.status["can_quick"]:
+        return {"accepted": False}
+    current.quick.set()
+    return {"accepted": True}
 
 
 @app.post("/api/scan/photo")
-async def scan_photo(files: list[UploadFile] = File(...)):
+async def scan_photo(files: list[UploadFile] = File(...), job: str = ""):
     """Keep model imports, decoding, inference and mesh generation off the WebSocket loop."""
     if _scan_lock.locked():
         raise HTTPException(409, "공간 복원이 이미 진행 중입니다. 완료 후 다시 시도하세요.")
+    global _scan_progress
     async with _scan_lock:
+        progress = _scan_progress = ScanProgress(job)
         try:
-            return await run_in_threadpool(_restore_scan, files)
+            result = await run_in_threadpool(_restore_scan, files, progress)
+            progress.report("done", "3D 복원 완료")
+            return result
         except (UnidentifiedImageError, Image.DecompressionBombError):
             raise HTTPException(400, "사진을 읽을 수 없습니다. JPG 또는 PNG로 변환해 다시 선택하세요.")
         except torch.cuda.OutOfMemoryError:
             raise HTTPException(503, "GPU 메모리가 부족합니다. 추적을 중지하고 정면 사진 한 장으로 다시 시도하세요.")
         except Exception as e:
             err(e)
+        finally:
+            if progress.status["stage"] != "done":
+                progress.report("error", "복원 중 오류 발생")
 
 
-def _restore_scan(files):
+def _restore_scan(files, progress=None):
+    progress = progress or ScanProgress("")
+    progress.report("decode", "입력 파일 읽는 중")
     t0 = time.perf_counter()
     scan = A()
+    device = scan.DEVICE
     mode = "MoGe-2"
     notice = ""
     has_video = False
@@ -256,6 +298,7 @@ def _restore_scan(files):
         for i, f in enumerate(files):
             ext = Path(f.filename or "").suffix.lower()
             if ext in scan.VIDEO_EXT:
+                progress.report("decode", "영상에서 선명한 화면 추출 중")
                 has_video = True
                 folder = Path(tmp) / str(i)
                 folder.mkdir()
@@ -280,22 +323,56 @@ def _restore_scan(files):
                 break
 
         if paths:
+            progress.report("select", "시점 비교 및 기준 화면 선택 중")
             paths, capture = select_views(paths, video=has_video)
             with Image.open(paths[0]) as image:
                 photo = np.array(image.convert("RGB"))
         st = None
         if len(paths) >= 2:
             try:
-                st, _ = scan.analyze_multi(paths, 1, scan.new_state(), web=True)
+                area_labels.classifier.cache_clear()
+                scan.release_scan_models()
+                if S["st"] is not None:
+                    S["st"]["sam_ready"] = False
+                limit, compact = multiview.gpu_budget()
+                if limit < 2:
+                    raise multiview.SingleView("다중 시점용 GPU 메모리 부족" if device == "cuda" else "CUDA 미사용")
+                if len(paths) > limit:
+                    paths = multiview.choose_views(paths, limit)
+                    capture.update(used=len(paths), advice="GPU 여유에 맞춰 시점을 골랐습니다. " + capture["advice"])
+                progress.report("startup", sampled=capture["sampled"], used=len(paths))
+                result = multiview.reconstruct(paths, Path(tmp), scan.MAX_SIDE, compact,
+                                               progress.report, progress.quick)
+                progress.report("scale", "기준 화면으로 실제 크기 추정 중")
+                st, _ = scan.finish_multi(result, web=True)
                 mode = "VGGT 다중시점"
             except Exception as exc:
-                cause = "GPU 메모리 부족" if isinstance(exc, torch.cuda.OutOfMemoryError) else "다중시점 정합 실패"
-                capture.update(used=1, advice=f"{cause}로 기준 화면 한 장을 사용했습니다. 실제 너비로 크기를 맞춰 주세요.")
-                notice = f"{cause} · 기준 화면 한 장으로 전환 · "
-                print(f"[scan] VGGT fallback ({type(exc).__name__})", flush=True)
+                if isinstance(exc, multiview.SingleView):
+                    cause = str(exc)
+                elif isinstance(exc, torch.cuda.OutOfMemoryError):
+                    cause = "GPU 메모리 부족"
+                else:
+                    cause = "다중 시점 정합 실패"
+                capture.update(used=1, advice=f"{cause} · 기준 화면 한 장을 사용했습니다. 실제 너비로 크기를 맞춰 주세요.")
+                notice = f"{cause} · "
+                print(f"[scan] VGGT fallback ({type(exc).__name__}): {exc}", flush=True)
         if st is None:
-            st, _ = scan.analyze(photo, scan.new_state(), web=True)
+            low_memory = device == "cuda" and multiview.gpu_memory()[0] < 2 * 1024**3
+            if not low_memory:
+                progress.report("single", notice + "기준 화면의 깊이 계산 중", used=1, sampled=capture["sampled"])
+                try:
+                    st, _ = scan.analyze(photo, scan.new_state(), web=True)
+                except torch.cuda.OutOfMemoryError:
+                    low_memory = True
+            if low_memory:
+                device = "cpu"
+                scan.release_scan_models()
+                torch.cuda.empty_cache()
+                progress.report("single", "GPU 여유 부족 · CPU로 기준 화면 복원 중", used=1, sampled=capture["sampled"])
+                st, _ = scan.analyze(photo, scan.new_state(), web=True, low_memory=True)
+                notice += "CPU 절약 모드 · "
 
+    progress.report("mesh", "사진을 3D 표면에 입히는 중")
     if not st["valid"].any():
         raise ValueError("깊이를 추정하지 못했습니다. 조명과 초점을 확인하고 정면 사진으로 다시 시도하세요.")
     st["stand_px"] = st["stand_cm"] = None
@@ -305,7 +382,7 @@ def _restore_scan(files):
         "cloud": {**(cloud(st) or {}), "mesh": web_scene.depth_mesh(st, booth=False)},
         "mode": mode,
         "guides": area_tools.guides(st["img"]),
-        "device": scan.DEVICE,
+        "device": device,
     })
     result["msg"] = f"{notice}{mode} 3D 복원 완료 · {time.perf_counter() - t0:.1f}초 · 정면 카메라 위치를 클릭하세요"
     S["st"] = st
@@ -397,12 +474,17 @@ def zones_from_centers(st: dict, centers_px: list[tuple[int, int]], h: float = 9
 
 
 @app.post("/api/scan/point")
-def scan_point(p: dict):
+async def scan_point(p: dict):
+    if _scan_lock.locked():
+        raise HTTPException(409, "공간 분석이 끝난 뒤 다시 시도하세요.")
+    async with _scan_lock:
+        return await run_in_threadpool(_scan_point, p)
+
+
+def _scan_point(p):
     st = S["st"]
     if st is None:
         raise HTTPException(400, "먼저 부스 사진을 올려주세요.")
-    if _scan_lock.locked():
-        raise HTTPException(409, "공간 분석이 끝난 뒤 다시 시도하세요.")
     kind = p.get("kind", "camera")
     try:
         if kind == "camera":
@@ -600,7 +682,12 @@ async def scan_auto_posters(fast: bool = True):
         return cands
 
     try:
-        cands = await run_in_threadpool(_run)
+        if _scan_lock.locked():
+            raise HTTPException(409, "공간 분석이 진행 중입니다.")
+        async with _scan_lock:
+            cands = await run_in_threadpool(_run)
+    except HTTPException:
+        raise
     except Exception as e:
         err(e)
     if not cands:

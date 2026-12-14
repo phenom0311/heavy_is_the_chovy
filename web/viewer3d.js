@@ -168,6 +168,7 @@ export class BoothViewer3D {
     this.labelUnit=2/(h*this.camera.projectionMatrix.elements[5]);
     this.renderer.setSize(w, h, false);
     if (this.sceneData && this.preset) this.fitView();
+    if (this.scanGeometry && this.container.clientWidth) this.fitScan();
   }
 
   _clear(group) {
@@ -185,6 +186,7 @@ export class BoothViewer3D {
   }
 
   setScene(s) {
+    this.scanGeometry = null;
     this.sceneData = s;
     this.standMarker=null;
     this.crowdBounds=null;
@@ -385,7 +387,31 @@ export class BoothViewer3D {
   }
 
   /** 스캔 직후 원본 포인트 클라우드 미리보기 (OpenCV m: x 오른쪽, y 아래, z 앞) */
+  fitScan() {
+    // Fit the measured vertices inside the preview, including narrow phones.
+    const geo = this.scanGeometry;
+    const center = geo.boundingSphere.center;
+    const axis = new THREE.Vector3(.085,.035,1).normalize();
+    const right = new THREE.Vector3().crossVectors(this.camera.up,axis).normalize();
+    const up = new THREE.Vector3().crossVectors(axis,right);
+    const tan = Math.tan(THREE.MathUtils.degToRad(this.camera.fov*.5));
+    const vertex = new THREE.Vector3();
+    const pos = geo.getAttribute('position');
+    let distance = this.controls.minDistance;
+    for (let i=0; i<pos.count; i++) {
+      vertex.fromBufferAttribute(pos,i).sub(center);
+      const z = vertex.dot(axis);
+      distance = Math.max(distance, z + Math.abs(vertex.dot(right))/(tan*this.camera.aspect*.92),
+        z + Math.abs(vertex.dot(up))/(tan*.78));
+    }
+    this.controls.maxDistance = Math.max(1200,distance*2);
+    this.controls.target.copy(center);
+    this.camera.position.copy(center).addScaledVector(axis,distance);
+    this.controls.update();
+  }
+
   setRawCloud(d) {
+    this.scanGeometry = null;
     this._clear(this.cloudGroup);
     this._clear(this.zoneGroup);
     this._clear(this.camGroup);
@@ -396,10 +422,8 @@ export class BoothViewer3D {
       const model = surface(d.mesh);
       this.cloudGroup.add(model);
       model.geometry.computeBoundingSphere();
-      const bs = model.geometry.boundingSphere;
-      this.controls.target.copy(bs.center);
-      this.camera.position.copy(bs.center).add(new THREE.Vector3(.18,.08,2.15).multiplyScalar(bs.radius));
-      this.controls.update();
+      this.scanGeometry = model.geometry;
+      this.fitScan();
       return;
     }
     if (!d?.p?.length) return;
@@ -420,12 +444,8 @@ export class BoothViewer3D {
     geo.computeBoundingSphere();
     const mat = makeSoftSplatMaterial(5.4);
     this.cloudGroup.add(new THREE.Points(geo, mat));
-    const bs = geo.boundingSphere;
-    if (bs) {
-      this.controls.target.copy(bs.center);
-      this.camera.position.set(bs.center.x + bs.radius * 0.35, bs.center.y + bs.radius * 0.25, bs.center.z + bs.radius * 1.35);
-      this.controls.update();
-    }
+    this.scanGeometry = geo;
+    this.fitScan();
   }
 
   _partition(parent,width,bottom,top) {

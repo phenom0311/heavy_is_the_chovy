@@ -287,7 +287,12 @@ input[type=checkbox],input[type=range]{accent-color:var(--acc);margin:0;min-heig
 .drop-in b{font-size:clamp(24px,2.7vw,46px);letter-spacing:-.07em}
 .drop-in span{color:var(--mut);font-size:15px;max-width:500px;line-height:1.7}
 .drop-in em{font-style:normal;margin-top:6px;font-size:15px;background:var(--acc);color:white;padding:13px 30px;font-weight:700}
-.scan-start.busy #uploadMsg{position:absolute;inset:0;display:grid;place-content:center;gap:20px;padding:18px;background:#f9f8f1f5;font-size:15px;color:var(--txt);z-index:2}
+.scan-wait{display:none;text-align:center}
+.scan-start:not(.busy) .scan-wait:has(#uploadMsg:not(:empty)){display:block}
+.scan-start.busy .scan-wait{position:absolute;inset:0;display:grid;place-content:center;justify-items:center;gap:12px;padding:18px;background:var(--panel);z-index:3}
+.scan-start.busy #uploadMsg{display:grid;gap:20px;font-size:clamp(17px,2vw,28px);font-weight:650;color:var(--txt);word-break:keep-all}
+#scanElapsed{font-size:14px;color:var(--mut);font-variant-numeric:tabular-nums}
+#quickViewBtn{margin-top:16px;min-height:42px;white-space:normal}
 .scan-start.busy #uploadMsg::before{content:"";justify-self:center;width:100px;height:2px;background:linear-gradient(90deg,var(--line),var(--acc),var(--line)) 0 0 / 200% 100%;animation:restore 1.7s linear infinite}
 @keyframes restore{to{background-position:-200% 0}}
 
@@ -300,6 +305,7 @@ input[type=checkbox],input[type=range]{accent-color:var(--acc);margin:0;min-heig
 .view-seg{position:absolute;right:10px;top:10px;z-index:4;background:var(--panel);padding:0 14px;gap:18px}
 .reupload-btn{position:absolute;right:10px;bottom:10px;z-index:4;background:var(--panel)}
 .cloud-cap{position:absolute;left:12px;bottom:12px;display:flex;flex-direction:column;gap:2px;pointer-events:none;z-index:4}
+.scan-view:has(#cloudCap:not([hidden])) #scanStatus{display:none}
 .cloud-cap b{font-size:14px}.cloud-cap span{font-size:11.5px;color:var(--mut)}
 .scan-view.working::after{content:"AI 영역 분할 중…";position:absolute;inset:0;display:flex;align-items:center;justify-content:center;background:#faf9f3bf;font-weight:700;z-index:10}
 
@@ -415,7 +421,7 @@ input[type=checkbox],input[type=range]{accent-color:var(--acc);margin:0;min-heig
 }
 @media(max-width:960px){
   .page,.scan-layout{display:block}
-  .scan-view{height:65vh}
+  .scan-view{flex:none;height:clamp(380px,65svh,820px)}
   .scan-main{padding:14px;border:none}
   .scan-start{min-height:66vh}
   .stage{min-height:clamp(460px,68vh,730px)}
@@ -491,7 +497,10 @@ input[type=checkbox],input[type=range]{accent-color:var(--acc);margin:0;min-heig
   .steps li{font-size:11px;padding:8px 5px;word-break:keep-all}
   .steps li:before{display:block}
   .scan-view{padding:65px 2px 45px}
-  .scan-view .hint{top:5px;left:5px;font-size:10px;padding:2px 5px}
+  .scan-view .hint{top:41px;left:5px;font-size:10px;padding:2px 5px}
+  .scan-view .view-seg{top:4px;right:5px}
+  .scan-view .reupload-btn{bottom:5px;right:5px}
+  .cloud-cap{bottom:4px;left:6px}
   .view-seg{top:30px;right:6px}
   .cloud-cap{font-size:11px}
   .report-page{padding:12px}

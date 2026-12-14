@@ -11,9 +11,7 @@ const steps = [...document.querySelectorAll('#steps li')];
 const stepTo = k => steps.forEach((li, i) => { li.classList.toggle('done', i < k); li.classList.toggle('on', i === k); });
 const status = s => {
   $('#scanStatus').textContent=s;
-  let msg=$('#uploadMsg');
-  if(!msg){msg=document.createElement('div');msg.id='uploadMsg';msg.setAttribute('role','status');$('#drop').append(msg);}
-  msg.textContent=s;
+  $('#uploadMsg').textContent=s;
 };
 
 async function api(path, body, isForm) {
@@ -268,20 +266,52 @@ async function upload(files) {
   const fd = new FormData();
   for (const f of files) fd.append('files', f);
   $('#drop').classList.add('busy');
-  const multi=files.length>1 || files[0].type.startsWith('video/');
-  const started=performance.now();
-  const input=$('#photoIn');
-  input.disabled=true;
+  const job = crypto.randomUUID?.() ?? Date.now()+'-'+Math.random().toString(36).slice(2);
+  const started = performance.now();
+  const input = $('#photoIn'), quick = $('#quickViewBtn'), elapsed = $('#scanElapsed');
+  input.disabled = true;
   $('#drop').setAttribute('aria-busy','true');
-  const progress=()=>{
-    const sec=Math.floor((performance.now()-started)/1000);
-    status((multi?'여러 시점 복원 중':'정면 사진 복원 중')+' · '+sec+'초'+
-      (sec>=15?' · 첫 실행에는 모델 준비 시간이 필요합니다.':''));
+  status('파일 전송 중');
+  let active = true, polling = false, switching = false, requested = false, details = '';
+  async function progress() {
+    const sec = Math.floor((performance.now()-started)/1000);
+    elapsed.textContent = details + sec + '초 경과';
+    if (polling || switching) return;
+    polling = true;
+    try {
+      const r = await fetch('/api/scan/progress/'+job, {cache:'no-store', signal:AbortSignal.timeout(4000)});
+      const state = await r.json();
+      if (!active || switching || !state.message) return;
+      details = state.sampled>1 ? state.used+' / '+state.sampled+'장 사용 · ' : '';
+      elapsed.textContent = details + sec + '초 경과';
+      if (requested && state.can_quick) return;
+      if ($('#uploadMsg').textContent !== state.message) status(state.message);
+      quick.hidden = !state.can_quick || requested;
+    } catch {
+      if (active && !switching) status('진행 상태 다시 확인 중');
+    } finally {
+      polling = false;
+    }
+  }
+  quick.onclick = async () => {
+    quick.disabled = switching = true;
+    status('기준 화면으로 전환 요청 중');
+    try {
+      const result = await api('quick/'+job, {});
+      requested = result.accepted;
+      if (active && requested) status('다중 시점 계산 종료 중');
+    } catch {
+      if (active) status('전환 요청 실패 · 복원 진행 중');
+    } finally {
+      if (active) {
+        quick.hidden = true;
+        quick.disabled = switching = false;
+      }
+    }
   };
-  progress();
-  const timer=setInterval(progress,1000);
+  const timer = setInterval(progress, 1000);
   try {
-    const d = await api('photo', fd, true);
+    const d = await api('photo?job='+job, fd, true);
     data = null;
     zoneNames.clear();
     zoneKinds.clear();
@@ -295,13 +325,19 @@ async function upload(files) {
   } catch (err) {
     status(err instanceof TypeError && err.message==='Failed to fetch'
       ? '서버에 연결할 수 없습니다. 실행 상태를 확인하고 같은 파일을 다시 선택하세요.' : err.message);
+  } finally {
+    active = false;
+    clearInterval(timer);
+    quick.hidden = true;
+    quick.disabled = false;
+    quick.onclick = null;
+    elapsed.textContent = '';
+    input.disabled = false;
+    input.value = '';
+    $('#drop').removeAttribute('aria-busy');
+    $('#drop').classList.remove('busy');
+    busy = false;
   }
-  clearInterval(timer);
-  input.disabled=false;
-  input.value='';
-  $('#drop').removeAttribute('aria-busy');
-  $('#drop').classList.remove('busy');
-  busy = false;
 }
 
 $('#photoIn').onchange = e => upload(e.target.files);
@@ -311,6 +347,7 @@ $('#reuploadBtn').onclick = () => {
   editing=null;
   data = null;
   $('#scanView').hidden = true;
+  status('');
   $('#drop').hidden = false;
   $('.scan-side').hidden=true;
   $('#photoIn').value = '';
