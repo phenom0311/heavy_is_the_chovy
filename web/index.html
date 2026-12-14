@@ -61,7 +61,7 @@
           <div class="pop-row"><label class="chk"><input type="checkbox" id="preciseChk" checked> 고해상도 추론</label>
             <label class="chk"><input type="checkbox" id="stableChk" checked> 시선 안정화</label></div>
           <label class="chk"><input type="checkbox" id="sideAssist" checked> 측면 머리 방향 보조 (실험)</label>
-          <label class="chk"><input type="checkbox" id="anonymous" checked> 익명 실루엣</label>
+          <label class="chk"><input type="checkbox" id="anonymous" checked> 단일 시선 표식</label>
           <label class="chk"><input type="checkbox" id="toneChk" checked> 보정·검증 안내음</label>
           <p class="note">0°에서는 시선이 포스터 안에 닿을 때만 집계합니다. 측면 보조는 고개와 눈이 같은 쪽을 향할 때 머리 방향을 최대 90% 반영합니다. 추론 옵션은 다음 시작부터 적용됩니다.</p>
           <div class="pop-row view-tools">
@@ -242,11 +242,12 @@
       <div class="pip empty" id="pip">
         <img id="livePreview" alt="실시간 카메라" hidden>
         <video id="vid" playsinline muted hidden></video>
-        <canvas id="ov" hidden></canvas>
+        <button id="hideFeed" aria-label="영상 숨기기" title="영상 숨기기">×</button>
         <span class="pip-badge mono" id="pipBadge">LIVE</span>
       </div>
 
 
+      <button id="restoreFeed" class="mini" hidden>카메라 화면 보기</button>
       <div class="legend mono" id="stageLegend">
         <span>드래그로 회전 &nbsp; / &nbsp; 휠로 확대</span>
       </div>
@@ -256,6 +257,7 @@
       <span id="streamTime"></span>
       <progress id="streamProgress" aria-label="실시간 검사 진행률"></progress>
       <span id="streamCount"></span>
+      <button id="showStream" class="mini" aria-pressed="false">원본 보기</button>
       <button id="checkReport" class="mini" hidden>순서 비교 ↗</button>
     </div>
     <div class="timeline" id="tlCard" hidden>

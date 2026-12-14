@@ -58,23 +58,25 @@ function sculpt(material, build) {
   return new T.Mesh(geometry,material);
 }
 
-function studio() {
+function studio(marker=false) {
   return new T.ShaderMaterial({
     vertexColors:true,
     uniforms:{tint:{value:new T.Color(0x9bc7d7)}, light:{value:.3}},
     vertexShader:`
+      varying vec3 local;
       varying vec3 pigment, norm, eye;
       void main(){
         vec4 p=modelViewMatrix*vec4(position,1.);
         norm=normalMatrix*normal;
         pigment=color;
+        local=position;
         eye=-p.xyz;
         gl_Position=projectionMatrix*p;
       }`,
     fragmentShader:`
       uniform vec3 tint;
       uniform float light;
-      varying vec3 pigment,norm,eye;
+      varying vec3 pigment,norm,eye,local;
       void main(){
         vec3 n=normalize(norm), v=normalize(eye);
         vec3 key=normalize(vec3(-.62,.86,.45));
@@ -86,6 +88,11 @@ function studio() {
         c+=vec3(.042,.046,.05)*sheen;
         c+=vec3(.17,.22,.28)*(edge*.55+pow(back,3.));
         c+=tint*light*(.015+edge*.46+.23*pow(back,4.));
+        ${marker ? `
+          float front=1.-smoothstep(-10.,-4.,local.z);
+          float line=1.-smoothstep(.8,1.65,abs(local.y));
+          c=mix(c, tint*.72+vec3(.34), line*(.22+front*.78));
+        ` : ''}
         gl_FragColor=vec4(c,1.);
         #include <colorspace_fragment>
       }`
@@ -254,43 +261,33 @@ function trouser(mat,cloth,s) {
   });
 }
 
-// 신체 치수와 신원을 재구성하지 않는다. 모든 ID에 같은 무표정 실루엣을 쓴다.
-function silhouette(mat,side=0){
-  const ink=0x272932;
-  const surface=rows=>sculpt(mat,loft=>loft(ink,rows,{n:28,smooth:3,power:.95}));
-  if(side){
-    const s=side;
-    const sleeve=surface([
-      [-89,.4,.5,22*s,-2],[-86,2.1,3,22*s,-1.6],[-81,2.55,3.6,22.6*s,-1.5],
-      [-75,2.58,2.68,23*s,.2],[-62,4.15,4.6,23.7*s,4],[-52,3.97,4.35,23.2*s,6],
-      [-38,5.4,6,21*s,3.5],[-28,6.1,6.7,18.8*s,3],[-23,4.6,5.8,17.2*s,3],[-20,.8,1.4,15*s,2]]);
-    const leg=surface([
-      [-159,4.9,11,10.8*s,-1],[-157.2,5.3,12,10.8*s,-1.5],[-154,5.1,11.2,10.8*s,-1.1],
-      [-151,4.1,6.6,10.8*s,2],[-145,3.9,4.3,10.7*s,3.5],[-128,5.9,6.8,10*s,4.9],
-      [-111,5.3,6.5,9.4*s,1.8],[-99,7.2,8.4,8.8*s,2.4],[-83,8.7,10,8.1*s,3.3],
-      [-72,8.7,10.8,7*s,2.9],[-63,6,7,6*s,2.6]]);
-    return {sleeve,leg};
-  }
-  const face=surface([[-11,.7,1,0,-4],[-10,4.3,4.8,0,-3.2],[-7.2,6.6,6.75,0,-2],
-    [-2,8.2,9.25,0,.4],[3.3,8.85,10.6,0,1],[8.3,7.25,8.7,0,1.5],
-    [11.3,4.3,5.2,0,1.5],[12.5,.4,.4,0,1.5]]);
-  const upper=surface([[-79,5,5.6,0,3],[-76,13.8,10.4,0,3],[-69,16.3,11.6,0,3],
-    [-60,15.4,10.2,0,3.2],[-52,14.7,10.1,0,3.3],[-39,17.8,12,0,2.5],[-29,19.5,12.1,0,3],
-    [-24,19.1,10.55,0,3],[-20,14.8,8.3,0,3.3],[-16,7.6,6,0,2.6],[-12,5.25,5.2,0,2],
-    [-5,5.9,5.7,0,1.2]]);
-  return {face,upper};
+// 시선의 시작점에 둔 한 덩어리의 표식. 바닥이나 추정 키로 크기를 정하지 않는다.
+function marker(){
+  const mat=studio(true);
+  const body=sculpt(mat,loft=>loft(0x24292e,[
+    [-36,.2,.2],[-35,3.6,3.5],[-30,7.7,7.3],[-21,10.5,10.2],
+    [-10,12.3,12],[-1,13,13],[5,12,12],[10,8.3,8.3],[12.5,4,4],[13,.1,.1]
+  ],{n:48,smooth:5}));
+  const light=mat.uniforms;
+  body.userData.pose=(eye,floor,aim,headDir,color,active,t,dt,snap)=>{
+    body.position.copy(eye);
+    const yaw=Math.atan2(-aim.x,-aim.z);
+    body.rotation.y=yaw;
+    light.tint.value.copy(color);
+    light.light.value+=((active ? .85 : .14)-light.light.value)*(snap?1:1-Math.exp(-dt*9));
+  };
+  return body;
 }
 
 export function avatar(id,anonymous=true) {
+  if(anonymous) return marker();
   const style=(id-1)%outfits.length, cloth=outfits[style];
   const material=studio(), root=new T.Group();
-  const {face,upper}=anonymous ? silhouette(material)
-    : {face:head(material,cloth,style%3),upper:jacket(material,cloth,style)};
+  const face=head(material,cloth,style%3), upper=jacket(material,cloth,style);
   root.add(face,upper);
   const joints=[-1,1].map(s=>{
-    const pocket=!anonymous && ((style===0 && s<0) || style===1);
-    const {sleeve,leg}=anonymous ? silhouette(material,s)
-      : {sleeve:arm(material,cloth,s,pocket),leg:trouser(material,cloth,s)};
+    const pocket=(style===0 && s<0) || style===1;
+    const sleeve=arm(material,cloth,s,pocket), leg=trouser(material,cloth,s);
     sleeve.geometry.translate(-s*19,27,-3);
     sleeve.position.set(s*19,-27,3);
     leg.geometry.translate(-s*8,73,-3);
@@ -303,14 +300,8 @@ export function avatar(id,anonymous=true) {
   root.userData.pose=(eye,floor,aim,headDir,color,active,t,dt,snap)=>{
     const instant=snap || !initialized;
     const ease=rate=>instant ? 1 : 1-Math.exp(-dt*rate);
-    const height=Math.max(30,eye.y-floor);
-    // 바닥에서 추정 눈 위치까지의 길이만 맞추고 머리 폭을 키에 비례해 키우지 않는다.
-    const size=height/159;
     root.position.copy(eye);
-    if(anonymous){
-      root.scale.set(1,size,1);
-      face.scale.y=1/size;
-    } else root.scale.setScalar(size);
+    root.scale.setScalar(Math.max(30,eye.y-floor)/159);
     const gaze=Math.atan2(-aim.x,-aim.z);
     if(headDir) forward.fromArray(headDir);
     else forward.copy(aim);
@@ -337,7 +328,7 @@ export function avatar(id,anonymous=true) {
       sleeve.position.y=-27+breath;
     }
     light.tint.value.lerp(color,ease(8));
-    light.light.value+=((active ? (anonymous ? .32 : .94) : .10)-light.light.value)*ease(7);
+    light.light.value+=((active ? .94 : .10)-light.light.value)*ease(7);
     initialized=true;
   };
   return root;

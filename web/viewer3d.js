@@ -7,14 +7,8 @@ import { avatar } from './visitor.js';
 import { surface, floorPlane, beam } from './exhibit.js';
 import { OrbitControls } from '/vendor/OrbitControls.js';
 
-// 선택한 포스터 판정값과 독립적인 표시 좌표. 3D와 평면도에서 같은 점을 쓴다.
-export function boardPoint(board,person) {
-  if(!board || !person?.ray || person.visible===false || person.ray[2]>=-.01) return null;
-  const k=(board.d-person.pos_cm[2])/person.ray[2];
-  if(k<=0 || k>800) return null;
-  const [x,y]=person.pos_cm.map((v,i)=>v+person.ray[i]*k);
-  return {x,y,inside:Math.abs(x-board.x)<=board.w/2 && Math.abs(y-board.y)<=board.h/2};
-}
+import { boardPoint } from './visits.js';
+export { boardPoint };
 
 function makeSpriteLabel(text, color = '#252520', bg = null, fontSize = 34) {
   const cv = document.createElement('canvas');
@@ -156,6 +150,8 @@ export class BoothViewer3D {
 
     const ro = new ResizeObserver(() => this.resize());
     ro.observe(container);
+    this.feed=container.parentElement.querySelector('.pip');
+    if(this.feed) ro.observe(this.feed);
     this.resize();
     this._anim();
   }
@@ -163,7 +159,11 @@ export class BoothViewer3D {
   resize() {
     const w = this.container.clientWidth || 640;
     const h = this.container.clientHeight || 420;
-    this.camera.aspect = w / h;
+    // Keep the board centred in the unobstructed area without cropping the floor.
+    const inset=this.feed?.clientWidth && !matchMedia("(max-width:720px)").matches ? Math.min(this.feed.offsetWidth+32,w*.42) : 0;
+    this.camera.clearViewOffset();
+    this.camera.aspect = (w-inset)/h;
+    if(inset) this.camera.setViewOffset(w-inset,h,0,0,w,h);
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h, false);
     if (this.sceneData && this.preset) this.fitView();
@@ -584,9 +584,14 @@ export class BoothViewer3D {
 
         const badge = makeSpriteLabel(String(p.id).padStart(2,'0'), '#fffef9', '#201f1d', 31);
         badge.scale.multiplyScalar(1.62);
-        g.add(body,footRing,gazeCone,rayLine,hitRing,badge);
+        const dropLine=new THREE.Line(
+          new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(),new THREE.Vector3(0,-1,0)]),
+          new THREE.LineDashedMaterial({color:0x383835,dashSize:.024,gapSize:.025,transparent:true,opacity:.44})
+        );
+        dropLine.computeLineDistances();
+        g.add(body,footRing,gazeCone,rayLine,hitRing,badge,dropLine);
         this.peopleGroup.add(g);
-        node = {group:g, body, contact, footRing, gazeCone, rayLine, hitRing, hitGlow, badge,
+        node = {group:g, body, contact, dropLine, footRing, gazeCone, rayLine, hitRing, hitGlow, badge,
           start:new THREE.Vector3(...p.pos_cm), end:new THREE.Vector3(), to:new THREE.Vector3(),
           target:new THREE.Vector3(), initial:true, id:p.id};
         const track = new THREE.BufferGeometry();
@@ -691,13 +696,16 @@ export class BoothViewer3D {
       n.body.userData.pose(a,this.floorY,dir,n.headDir,n.footRing.material.color,n.lit,t,dt,
         this.reduced.matches || n.snap);
       n.snap=false;
+      n.dropLine.visible=this.anonymous && a.y-this.floorY>36;
+      n.dropLine.position.set(a.x,a.y-36,a.z);
+      n.dropLine.scale.y=Math.max(0,a.y-36-this.floorY);
       n.contact.position.set(a.x,this.floorY+.4,a.z);
-      n.contact.scale.setScalar(Math.max(.4,(a.y-this.floorY)/159));
+      n.contact.scale.setScalar(this.anonymous ? .7 : Math.max(.4,(a.y-this.floorY)/159));
       n.badge.material.opacity=n.id===this.selectedId ? 1 : .82;
       n.footRing.material.opacity=n.id===this.selectedId ? .8 : .3;
       n.footRing.position.set(a.x,this.floorY+.65,a.z);
-      n.footRing.scale.setScalar(Math.max(1.45,(a.y-this.floorY)/65)+.044*Math.sin(3*t));
-      n.badge.position.set(a.x,a.y+Math.max(20,(a.y-this.floorY)*.17),a.z);
+      n.footRing.scale.setScalar((this.anonymous ? 1.52 : Math.max(1.45,(a.y-this.floorY)/65))+.044*Math.sin(3*t));
+      n.badge.position.set(a.x,a.y+(this.anonymous ? 24 : Math.max(20,(a.y-this.floorY)*.17)),a.z);
       const line=n.rayLine.geometry.attributes.position;
       line.setXYZ(0,a.x,a.y,a.z); line.setXYZ(1,b.x,b.y,b.z);
       line.needsUpdate=true;

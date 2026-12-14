@@ -340,6 +340,7 @@ $('#videoSel').onchange = e => {
 /* ───────── 실시간 카메라 WebSocket ───────── */
 function hideCameraFrame() {
   $('#pip').classList.add('empty');
+  $('#restoreFeed').hidden=true;
   $('#livePreview').removeAttribute('src');
 }
 
@@ -395,13 +396,13 @@ function applyLivePayload(d) {
     syncMode('실시간',d.active_count ? '관람객 번호를 누르면 시선 이동을 볼 수 있어요.' : '카메라 앞에서 포스터를 바라보세요.');
   }
   $('#modeLabel').classList.toggle('live',!noSignal);
-  if (d.preview) {
-    $('#pip').classList.remove('empty');
+  if (d.preview && !noSignal) {
+    $('#pip').classList.toggle('empty',!!state.feedHidden);
+    $('#restoreFeed').hidden=!state.feedHidden;
     $('#livePreview').hidden = false;
     $('#vid').hidden = true;
-    $('#ov').hidden = true;
     $('#livePreview').src = d.preview;
-    $('#pipBadge').textContent = `LIVE · ${d.fps || 0} FPS`;
+    $('#pipBadge').textContent = '실시간';
   }
   const {preview: frame, ...stats} = d;
   state.liveState = stats;
@@ -470,7 +471,11 @@ $('#checkReport').onclick=()=>$('#tabs [data-page="report"]').click();
 function endInspection(){
   const ws=state.inspection;
   state.inspection=null;
-  if(ws) ws.close();
+  if(ws) {
+    ws.close();
+    player.pause();
+    syncStream(true);
+  }
   $('#resetBtn').disabled=false;
   $('#videoMode').disabled=false;
   $('#videoSel').disabled=false;
@@ -504,6 +509,8 @@ function inspectSample(chosen){
     if(d.start){
       info=d;
       state.orderCheck={file:chosen.file,fps:info.source_fps,visits:[]};
+      state.streamTime=0;
+      state.streamFile='/samples/'+encodeURIComponent(chosen.file);
       $('#streamProgress').max=info.total;
       $('#streamProgress').value=0;
       $('#streamMeter').hidden=false;
@@ -520,6 +527,8 @@ function inspectSample(chosen){
       finish('사람 감지 '+d.detected+' / 처리 '+d.processed+'프레임 · 건너뜀 '+d.dropped);
       return;
     }
+    state.streamTime=d.frame/info.source_fps;
+    syncStream();
     $('#streamProgress').value=d.frame+1;
     $('#streamTime').textContent=timeLabel((d.frame+1)/info.source_fps)+' / '+timeLabel(info.total/info.source_fps);
     $('#streamCount').textContent='처리 '+d.processed+' / '+info.total+' · 건너뜀 '+d.dropped;
@@ -608,7 +617,6 @@ async function analyzeVideo() {
     $('#livePreview').hidden = true;
     const vid = $('#vid');
     vid.hidden = false;
-    $('#ov').hidden = true;
     vid.loop = true;
     vid.src = videoUrl;
     vid.playbackRate = +$('#videoSpeed').value;
@@ -663,19 +671,62 @@ function syncPlayer(){
   if(state.videoData) $('#modeLabel').textContent=paused?'일시정지':'영상 재생';
 }
 player.onpause=player.onplay=syncPlayer;
+function setFeedSize(w,h){
+  if(!w || !h) return;
+  const pip=$('#pip'), ratio=w/h;
+  if(pip.style.getPropertyValue('--ratio')!==String(ratio)){
+    pip.style.setProperty('--ratio',ratio);
+    pip.classList.toggle('portrait',h>w);
+  }
+}
 player.onloadedmetadata=()=>{
-  if(player.videoWidth) $('#pip').style.aspectRatio=player.videoWidth+' / '+player.videoHeight;
+  setFeedSize(player.videoWidth,player.videoHeight);
+  syncStream(true);
 };
+$('#livePreview').onload=e=>setFeedSize(e.target.naturalWidth,e.target.naturalHeight);
+
+function syncStream(force=false){
+  if(!state.streamFile || $('#pip').classList.contains('empty') || player.readyState<1) return;
+  if(force || (!player.seeking && Math.abs(player.currentTime-state.streamTime)>.12))
+    player.currentTime=state.streamTime;
+  if(state.inspection && player.paused && !player.ended)
+    player.play().catch(()=>{});
+}
+
 $('#playPause').onclick=()=>{
   if(!player.paused) player.pause();
   else player.play().catch(()=>toast('브라우저에서 영상을 재생할 수 없어요.'));
 };
 $('#videoSpeed').onchange=e=>{player.playbackRate=+e.target.value;};
 $('#videoSeek').oninput=e=>{player.currentTime=+e.target.value; state._jump=true;};
-$('#showVideo').onclick=()=>{
-  const hidden=$('#pip').classList.toggle('empty');
-  $('#showVideo').setAttribute('aria-pressed',String(!hidden));
-  $('#showVideo').textContent=hidden?'원본 보기':'원본 숨기기';
+function showOriginal(visible){
+  $('#pip').classList.toggle('empty',!visible);
+  for(const button of [$('#showVideo'),$('#showStream')]){
+    button.setAttribute('aria-pressed',String(visible));
+    button.textContent=visible?'원본 숨기기':'원본 보기';
+  }
+  if(!state.streamFile) return;
+  if(!visible) {player.pause();return;}
+  $('#pip').classList.add('recording');
+  $('#pipBadge').textContent='원본 영상';
+  $('#livePreview').hidden=true;
+  player.hidden=false;
+  player.loop=false;
+  player.playbackRate=1;
+  if(!player.hasAttribute('src')) player.src=state.streamFile;
+  syncStream(true);
+}
+$('#showVideo').onclick=$('#showStream').onclick=()=>showOriginal($('#pip').classList.contains('empty'));
+$('#hideFeed').onclick=()=>{
+  if(state.src==='video') return showOriginal(false);
+  state.feedHidden=true;
+  $('#pip').classList.add('empty');
+  $('#restoreFeed').hidden=false;
+};
+$('#restoreFeed').onclick=()=>{
+  state.feedHidden=false;
+  $('#pip').classList.remove('empty');
+  $('#restoreFeed').hidden=true;
 };
 
 function videoTick() {
@@ -865,8 +916,11 @@ async function stopAll() {
   state.videoData=null;
   if(viewer.review) viewer.setReview(false);
   $('#tlRow').hidden=$('#tlCard').hidden=true;
-  $('#pip').classList.remove('recording');
-  $('#pip').style.removeProperty('aspect-ratio');
+  state.streamFile=null;
+  state.feedHidden=false;
+  showOriginal(false);
+  $('#pip').classList.remove('recording','portrait');
+  $('#pip').style.removeProperty('--ratio');
   if(state.autoHidCloud && !state.scene?.board){
     viewer.setCloudVisible(true);
     $('#cloudChk').checked=true;
@@ -877,6 +931,7 @@ async function stopAll() {
   $('#vid').pause();
   if($('#vid').src.startsWith('blob:')) URL.revokeObjectURL($('#vid').src);
   $('#vid').removeAttribute('src');
+  $('#vid').load();
   hideCameraFrame();
   $('#lensBtn').hidden=$('#quickVerifyBtn').hidden=true;
   if(state.src==='server_cam') $('#runBtn').textContent='카메라 시작';
