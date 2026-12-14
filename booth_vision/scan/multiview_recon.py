@@ -11,7 +11,10 @@ import time
 import numpy as np
 import cv2
 from PIL import Image
-from scan_weights import cached_snapshot
+if __package__:
+    from .scan_weights import cached_snapshot
+else:
+    from scan_weights import cached_snapshot
 
 VGGT_ID = "facebook/VGGT-1B"
 _vggt = None

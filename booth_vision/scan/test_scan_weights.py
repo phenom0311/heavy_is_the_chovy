@@ -4,7 +4,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from scan_weights import cached_snapshot
+if __package__:
+    from .scan_weights import cached_snapshot
+else:
+    from scan_weights import cached_snapshot
 
 
 class CacheTest(unittest.TestCase):

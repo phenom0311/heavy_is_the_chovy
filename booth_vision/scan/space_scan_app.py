@@ -24,7 +24,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "common"))
 from geometry import fit_floor_plane, BoothFrame, summarize_object, summarize_poster
 import cv2
-from scan_weights import cached_snapshot
+if __package__:
+    from .scan_weights import cached_snapshot
+else:
+    from scan_weights import cached_snapshot
 LAYOUT_PATH = Path(__file__).resolve().parents[1] / "booth_layout.json"   # contracts/README.md 참고
 
 DEVICE = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
@@ -232,7 +235,10 @@ def analyze_multi(files, ref_no, st, web=False):
     if len(paths) < 2:
         raise gr.Error("사진을 2장 이상 넣어주세요. (정면 1장 + 좌우·대각선에서 3~5장 권장)")
     try:
-        import multiview_recon as MV
+        if __package__:
+            from . import multiview_recon as MV
+        else:
+            import multiview_recon as MV
         try:
             r = MV.reconstruct(paths, int(ref_no) - 1, DEVICE, MAX_SIDE)
         finally:
