@@ -44,7 +44,15 @@ _moge = _sam = _amg = _amg_obj = _font = None
 AMG_OBJ_POINTS = int(os.environ.get("AMG_OBJ_POINTS", "40"))   # 작은 물건(병·제품)용: 점을 더 촘촘히
 
 
-def moge():
+def release_scan_models():
+    """Drop only the scan module's model references before starting VGGT."""
+    import gc
+    global _moge, _sam, _amg, _amg_obj
+    _moge = _sam = _amg = _amg_obj = None
+    gc.collect()
+
+
+def moge(device=DEVICE):
     global _moge
     if _moge is None:
         try:
@@ -54,11 +62,11 @@ def moge():
         folder = cached_snapshot(MOGE_ID, "model.pt")
         source = folder / "model.pt" if folder else MOGE_ID
         try:
-            _moge = MoGeModel.from_pretrained(source).to(DEVICE).eval()
+            _moge = MoGeModel.from_pretrained(source).eval()
         except OSError as exc:
             raise RuntimeError(f"깊이 모델 {MOGE_ID}의 model.pt를 읽지 못했습니다. "
                                "models/hf에 저장된 모델과 네트워크 연결을 확인하세요.") from exc
-    return _moge
+    return _moge.to(device)
 
 
 def sam():
@@ -165,20 +173,21 @@ def fit_size(img):
 
 
 @torch.inference_mode()
-def analyze(img, st, web=False):
+def analyze(img, st, web=False, *, low_memory=False):
     if img is None:
         raise gr.Error("부스 전체 사진을 먼저 넣어주세요.")
     t0 = time.perf_counter()
     img = fit_size(img)
     st = new_state(); st["img"] = img
-    t = torch.tensor(img / 255.0, dtype=torch.float32, device=DEVICE).permute(2, 0, 1)
-    out = moge().infer(t, resolution_level=MOGE_RES, use_fp16=(DEVICE == "cuda"))
+    device = "cpu" if low_memory else DEVICE
+    t = torch.tensor(img / 255.0, dtype=torch.float32, device=device).permute(2, 0, 1)
+    out = moge(device).infer(t, resolution_level=MOGE_RES, use_fp16=(device == "cuda"))
     pts = out["points"].float().cpu().numpy()                     # (H,W,3) 미터, OpenCV 좌표
     valid = out["mask"].cpu().numpy().astype(bool) if "mask" in out else np.isfinite(pts).all(-1)
     st["pts"], st["valid"] = pts, valid & np.isfinite(pts).all(-1)
     st["normal"] = out["normal"].float().cpu().numpy() if "normal" in out else None
     st["up"], how = robust_up(pts[st["valid"]])
-    msg = f"3D 복원 완료 · {time.perf_counter() - t0:.1f}초 · {img.shape[1]}x{img.shape[0]} · 장치 {DEVICE} · 모델 {MOGE_ID} · 위쪽: {how}\n다음: '정면 카메라 위치' 모드로 사진 속 정면 카메라를 클릭하세요."
+    msg = f"3D 복원 완료 · {time.perf_counter() - t0:.1f}초 · {img.shape[1]}x{img.shape[0]} · 장치 {device} · 모델 {MOGE_ID} · 위쪽: {how}\n다음: '정면 카메라 위치' 모드로 사진 속 정면 카메라를 클릭하세요."
     if web:
         return st, msg
     return st, render_overlay(st), msg, plot3d(st), plan(st), table(st)
@@ -248,11 +257,21 @@ def analyze_multi(files, ref_no, st, web=False):
         raise gr.Error(f"VGGT가 설치되지 않았습니다. install_vggt.bat을 먼저 실행하세요. ({e})")
     except ValueError as e:
         raise gr.Error(str(e))
+    return finish_multi(r, ref_no, web)
+
+
+@torch.inference_mode()
+def finish_multi(r, ref_no=1, web=False):
+    """Apply metric scaling after the VGGT process has released its GPU memory."""
+    if __package__:
+        from .multiview_recon import metric_scale
+    else:
+        from multiview_recon import metric_scale
     st = new_state(); st["img"] = r["img"]
     # VGGT는 상대 크기 → 기준 사진을 MoGe-2(미터)로 한 번 더 보고 실제 크기로 맞춤
     t = torch.tensor(r["img"] / 255.0, dtype=torch.float32, device=DEVICE).permute(2, 0, 1)
     pm = moge().infer(t, resolution_level=MOGE_RES, use_fp16=(DEVICE == "cuda"))["points"].float().cpu().numpy()
-    k = MV.metric_scale(r["pts"], pm, r["valid"])
+    k = metric_scale(r["pts"], pm, r["valid"])
     note = f"실제 크기 배율 ×{k:.2f}(MoGe-2 기준)" if k else "실제 크기 맞춤 실패 → '크기 보정'에 줄자 값 하나 넣어주세요"
     if web and (not k or not np.isfinite(k) or k <= 0):
         raise ValueError("여러 시점의 실제 크기를 맞출 수 없습니다.")
