@@ -24,12 +24,12 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "common"))
 from geometry import fit_floor_plane, BoothFrame, summarize_object, summarize_poster
 import cv2
+from scan_weights import cached_snapshot
 LAYOUT_PATH = Path(__file__).resolve().parents[1] / "booth_layout.json"   # contracts/README.md 참고
 
 DEVICE = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
 # 속도는 사진 크기가 좌우함. vits나 낮은 MOGE_RES는 더 빠르지 않으면서 물체 크기가 달라지므로 기본으로 쓰지 않는다
-_hub = Path(os.environ.get("HF_HOME", Path.home() / ".cache" / "huggingface")) / "hub"
-_local_base = (_hub / "models--Ruicheng--moge-2-vitb-normal" / "snapshots").is_dir()
+_local_base = cached_snapshot("Ruicheng/moge-2-vitb-normal", "model.pt")
 MOGE_ID = os.environ.get("MOGE_ID", "Ruicheng/moge-2-vitb-normal" if DEVICE == "cpu" or _local_base else "Ruicheng/moge-2-vitl-normal")
 SAM_ID = os.environ.get("SAM_ID", "facebook/sam2.1-hiera-tiny")
 MAX_SIDE = int(os.environ.get("SCAN_MAX_SIDE", "1280"))        # 사진 긴 변 상한(px)
@@ -48,7 +48,13 @@ def moge():
             from moge.model.v2 import MoGeModel
         except ImportError:                       # 구버전 설치 시 MoGe-1로 대체
             from moge.model.v1 import MoGeModel
-        _moge = MoGeModel.from_pretrained(MOGE_ID).to(DEVICE).eval()
+        folder = cached_snapshot(MOGE_ID, "model.pt")
+        source = folder / "model.pt" if folder else MOGE_ID
+        try:
+            _moge = MoGeModel.from_pretrained(source).to(DEVICE).eval()
+        except OSError as exc:
+            raise RuntimeError(f"깊이 모델 {MOGE_ID}의 model.pt를 읽지 못했습니다. "
+                               "models/hf에 저장된 모델과 네트워크 연결을 확인하세요.") from exc
     return _moge
 
 
@@ -56,7 +62,13 @@ def sam():
     global _sam
     if _sam is None:
         from sam2.sam2_image_predictor import SAM2ImagePredictor
-        _sam = SAM2ImagePredictor.from_pretrained(SAM_ID, device=DEVICE)
+        from sam2.build_sam import HF_MODEL_ID_TO_FILENAMES, build_sam2
+        config, weights = HF_MODEL_ID_TO_FILENAMES[SAM_ID]
+        folder = cached_snapshot(SAM_ID, weights)
+        if folder:
+            _sam = SAM2ImagePredictor(build_sam2(config, str(folder / weights), device=DEVICE))
+        else:
+            _sam = SAM2ImagePredictor.from_pretrained(SAM_ID, device=DEVICE)
     return _sam
 
 
@@ -175,14 +187,16 @@ VIDEO_FRAMES = int(os.environ.get("VIDEO_FRAMES", "8"))
 _frame_cache = {}
 
 
-def video_frames(path, n=VIDEO_FRAMES):
+def video_frames(path, n=VIDEO_FRAMES, *, directory=None):
     """영상 → 고르게 n장 뽑아 jpg로 저장(흔들린 장면은 피해서 주변에서 가장 선명한 것)."""
-    if path in _frame_cache:
+    if directory is None and path in _frame_cache:
         return _frame_cache[path]
     cap = cv2.VideoCapture(path); total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     if total <= 0:
+        cap.release()
         raise gr.Error(f"영상을 읽을 수 없습니다: {os.path.basename(path)}")
-    out_dir = tempfile.mkdtemp(prefix="scan_frames_"); outs = []
+    out_dir = directory or tempfile.mkdtemp(prefix="scan_frames_")
+    outs = []
     for i in range(n):
         best, best_s = None, -1
         c = int((i + 0.5) * total / n)
@@ -194,7 +208,8 @@ def video_frames(path, n=VIDEO_FRAMES):
         if best is not None:
             p = os.path.join(out_dir, f"frame_{i + 1:02d}.jpg"); cv2.imwrite(p, best, [cv2.IMWRITE_JPEG_QUALITY, 95]); outs.append(p)
     cap.release()
-    _frame_cache[path] = outs
+    if directory is None:
+        _frame_cache[path] = outs
     return outs
 
 
@@ -212,13 +227,17 @@ def preview_files(files):
 
 
 @torch.inference_mode()
-def analyze_multi(files, ref_no, st):
+def analyze_multi(files, ref_no, st, web=False):
     paths = file_paths(files)
     if len(paths) < 2:
         raise gr.Error("사진을 2장 이상 넣어주세요. (정면 1장 + 좌우·대각선에서 3~5장 권장)")
     try:
         import multiview_recon as MV
-        r = MV.reconstruct(paths, int(ref_no) - 1, DEVICE, MAX_SIDE)
+        try:
+            r = MV.reconstruct(paths, int(ref_no) - 1, DEVICE, MAX_SIDE)
+        finally:
+            if web:
+                MV.unload()
     except ImportError as e:
         raise gr.Error(f"VGGT가 설치되지 않았습니다. install_vggt.bat을 먼저 실행하세요. ({e})")
     except ValueError as e:
@@ -229,12 +248,16 @@ def analyze_multi(files, ref_no, st):
     pm = moge().infer(t, resolution_level=MOGE_RES, use_fp16=(DEVICE == "cuda"))["points"].float().cpu().numpy()
     k = MV.metric_scale(r["pts"], pm, r["valid"])
     note = f"실제 크기 배율 ×{k:.2f}(MoGe-2 기준)" if k else "실제 크기 맞춤 실패 → '크기 보정'에 줄자 값 하나 넣어주세요"
+    if web and (not k or not np.isfinite(k) or k <= 0):
+        raise ValueError("여러 시점의 실제 크기를 맞출 수 없습니다.")
     k = k or 1.0
     st["pts"], st["valid"] = r["pts"] * k, r["valid"]
     st["cloud"], st["cloud_rgb"] = r["cloud"] * k, r["cloud_rgb"]
     st["up"], how = robust_up(st["cloud"])                     # 모든 사진의 점으로 위쪽 방향을 찾음
     msg = (f"여러 장 3D 복원 완료 · 사진 {r['n']}장 · {r['secs']:.0f}초 · 점 {len(st['cloud']):,}개 · {note} · 위쪽: {how}\n"
            f"다음: 아래 사진(기준 {int(ref_no)}번)에서 '정면 카메라 위치'를 클릭하세요.")
+    if web:
+        return st, msg
     return st, render_overlay(st), msg, plot3d(st), plan(st), table(st)
 
 

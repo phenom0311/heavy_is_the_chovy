@@ -11,7 +11,7 @@ const stepTo = k => steps.forEach((li, i) => { li.classList.toggle('done', i < k
 const status = s => {
   $('#scanStatus').textContent=s;
   let msg=$('#uploadMsg');
-  if(!msg){msg=document.createElement('div');msg.id='uploadMsg';$('#drop').append(msg);}
+  if(!msg){msg=document.createElement('div');msg.id='uploadMsg';msg.setAttribute('role','status');$('#drop').append(msg);}
   msg.textContent=s;
 };
 
@@ -163,7 +163,18 @@ async function upload(files) {
   const fd = new FormData();
   for (const f of files) fd.append('files', f);
   $('#drop').classList.add('busy');
-  status('3D 공간 복원 중…');
+  const multi=files.length>1 || files[0].type.startsWith('video/');
+  const started=performance.now();
+  const input=$('#photoIn');
+  input.disabled=true;
+  $('#drop').setAttribute('aria-busy','true');
+  const progress=()=>{
+    const sec=Math.floor((performance.now()-started)/1000);
+    status((multi?'여러 시점 복원 중':'정면 사진 복원 중')+' · '+sec+'초'+
+      (sec>=15?' · 첫 실행에는 모델 준비 시간이 필요합니다.':''));
+  };
+  progress();
+  const timer=setInterval(progress,1000);
   try {
     const d = await api('photo', fd, true);
     data = null;
@@ -176,8 +187,13 @@ async function upload(files) {
     }
     status(d.msg || '3D 복원 완료');
   } catch (err) {
-    status(err.message);
+    status(err instanceof TypeError && err.message==='Failed to fetch'
+      ? '서버에 연결할 수 없습니다. 실행 상태를 확인하고 같은 파일을 다시 선택하세요.' : err.message);
   }
+  clearInterval(timer);
+  input.disabled=false;
+  input.value='';
+  $('#drop').removeAttribute('aria-busy');
   $('#drop').classList.remove('busy');
   busy = false;
 }

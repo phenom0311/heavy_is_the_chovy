@@ -11,6 +11,7 @@ import time
 import numpy as np
 import cv2
 from PIL import Image
+from scan_weights import cached_snapshot
 
 VGGT_ID = "facebook/VGGT-1B"
 _vggt = None
@@ -20,8 +21,21 @@ def model(device):
     global _vggt
     if _vggt is None:
         from vggt.models.vggt import VGGT
-        _vggt = VGGT.from_pretrained(VGGT_ID).to(device).eval()
+        folder = cached_snapshot(VGGT_ID, "config.json", "model.safetensors")
+        net = VGGT.from_pretrained(str(folder) if folder else VGGT_ID)
+        # Only camera poses and depth are used to unproject the scene.
+        net.point_head = net.track_head = None
+        _vggt = net.to(device).eval()
     return _vggt
+
+
+def unload():
+    """Free the large multi-view model before loading depth, segmentation or gaze."""
+    global _vggt
+    _vggt = None
+    import torch
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
 
 def _ref_view(path, max_side):

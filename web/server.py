@@ -14,6 +14,7 @@ import base64
 import io
 import json
 import re
+import shutil
 import sys
 import tempfile
 import time
@@ -27,7 +28,7 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile, WebSocket, W
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
-from PIL import Image, ImageOps
+from PIL import Image, ImageOps, UnidentifiedImageError
 import uvicorn
 
 WEB = Path(__file__).resolve().parent
@@ -213,52 +214,84 @@ def view(st: dict, extra: dict | None = None) -> dict:
 
 
 # ================================================================== 1. 공간 스캔 API
+_scan_lock = asyncio.Lock()
+
+
 @app.post("/api/scan/photo")
 async def scan_photo(files: list[UploadFile] = File(...)):
-    """사진 1장(MoGe-2 고속) 또는 여러 장/스캔 영상(VGGT + MoGe-2 실제 크기)으로 3D 부스 복원."""
-    t0 = time.time()
-    raw_items = []
-    for f in files:
-        raw_items.append((f.filename or "upload.jpg", await f.read()))
+    """Keep model imports, decoding, inference and mesh generation off the WebSocket loop."""
+    if _scan_lock.locked():
+        raise HTTPException(409, "공간 복원이 이미 진행 중입니다. 완료 후 다시 시도하세요.")
+    async with _scan_lock:
+        try:
+            return await run_in_threadpool(_restore_scan, files)
+        except (UnidentifiedImageError, Image.DecompressionBombError):
+            raise HTTPException(400, "사진을 읽을 수 없습니다. JPG 또는 PNG로 변환해 다시 선택하세요.")
+        except torch.cuda.OutOfMemoryError:
+            raise HTTPException(503, "GPU 메모리가 부족합니다. 추적을 중지하고 정면 사진 한 장으로 다시 시도하세요.")
+        except Exception as e:
+            err(e)
 
-    is_video = any(fn.lower().endswith((".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v")) for fn, _ in raw_items)
-    used_mode = "MoGe-2"
+
+def _restore_scan(files):
+    t0 = time.perf_counter()
+    scan = A()
+    mode = "MoGe-2"
     notice = ""
-    try:
-        if len(raw_items) >= 2 or is_video:
-            with tempfile.TemporaryDirectory(prefix="eyeview_scan_") as tmp:
-                paths = []
-                for idx, (fn, data) in enumerate(raw_items):
-                    ext = Path(fn).suffix or ".jpg"
-                    p = Path(tmp) / f"in_{idx}{ext}"
-                    p.write_bytes(data)
-                    paths.append(str(p))
-                try:
-                    st, *_ = await run_in_threadpool(A().analyze_multi, paths, 1, A().new_state())
-                    used_mode = "VGGT 다중시점"
-                except Exception as exc:
-                    notice = f"다중시점 실패({type(exc).__name__}) · 기준 사진 한 장으로 복원 · "
-                    if is_video:
-                        frames = A().video_frames(paths[0], n=1)
-                        img0 = np.array(Image.open(frames[0]).convert("RGB"))
-                    else:
-                        img0 = np.array(ImageOps.exif_transpose(Image.open(io.BytesIO(raw_items[0][1]))).convert("RGB"))
-                    st, *_ = await run_in_threadpool(A().analyze, img0, A().new_state(), True)
-        else:
-            img0 = np.array(ImageOps.exif_transpose(Image.open(io.BytesIO(raw_items[0][1]))).convert("RGB"))
-            st, *_ = await run_in_threadpool(A().analyze, img0, A().new_state(), True)
-    except Exception as e:
-        err(e)
+    with tempfile.TemporaryDirectory(prefix="eyeview_scan_") as tmp:
+        paths = []
+        for i, f in enumerate(files):
+            ext = Path(f.filename or "").suffix.lower()
+            if ext in scan.VIDEO_EXT:
+                folder = Path(tmp) / str(i)
+                folder.mkdir()
+                video = folder / ("input" + ext)
+                with video.open("wb") as out:
+                    shutil.copyfileobj(f.file, out)
+                frames = scan.video_frames(str(video), directory=folder)
+                if not frames:
+                    raise ValueError("영상에서 화면을 읽을 수 없습니다. 정면 사진 한 장을 선택하세요.")
+                paths.extend(frames)
+            else:
+                with Image.open(f.file) as image:
+                    photo = scan.fit_size(np.array(ImageOps.exif_transpose(image).convert("RGB")))
+                if min(photo.shape[:2]) < 32:
+                    raise ValueError("사진이 너무 작습니다. 부스 전체가 보이는 원본 사진을 선택하세요.")
+                if len(files) == 1:
+                    break
+                path = Path(tmp) / f"{i}.png"
+                Image.fromarray(photo).save(path)
+                paths.append(str(path))
+            if len(paths) >= 8:
+                break
 
+        if paths:
+            with Image.open(paths[0]) as image:
+                photo = np.array(image.convert("RGB"))
+        st = None
+        if len(paths) >= 2:
+            try:
+                st, _ = scan.analyze_multi(paths, 1, scan.new_state(), web=True)
+                mode = "VGGT 다중시점"
+            except Exception as exc:
+                cause = "GPU 메모리 부족" if isinstance(exc, torch.cuda.OutOfMemoryError) else "다중시점 정합 실패"
+                notice = f"{cause} · 첫 화면 한 장으로 전환 · "
+                print(f"[scan] VGGT fallback ({type(exc).__name__})", flush=True)
+        if st is None:
+            st, _ = scan.analyze(photo, scan.new_state(), web=True)
+
+    if not st["valid"].any():
+        raise ValueError("깊이를 추정하지 못했습니다. 조명과 초점을 확인하고 정면 사진으로 다시 시도하세요.")
     st["stand_px"] = st["stand_cm"] = None
     st["extra_cams"] = []
-    S["st"] = st
-    return view(st, {
+    result = view(st, {
         "cloud": {**(cloud(st) or {}), "mesh": web_scene.depth_mesh(st, booth=False)},
-        "mode": used_mode,
-        "device": A().DEVICE,
-        "msg": f"{notice}{used_mode} 3D 복원 완료 · {time.time() - t0:.1f}초 · 다음: 정면 카메라 위치를 클릭하세요",
+        "mode": mode,
+        "device": scan.DEVICE,
     })
+    result["msg"] = f"{notice}{mode} 3D 복원 완료 · {time.perf_counter() - t0:.1f}초 · 정면 카메라 위치를 클릭하세요"
+    S["st"] = st
+    return result
 
 
 def _add_sam_poster(st: dict, x: int, y: int) -> dict:
