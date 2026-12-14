@@ -2,7 +2,7 @@
 
 실행: run_app.bat  →  http://127.0.0.1:8000
   /                 통합 웹 앱 (공간 스캔 · 실시간 3D 시선 뷰어 · 전시 통계 리포트)
-  /api/scan/*       MoGe-2 / VGGT 3D 복원 + SAM 2.1 포스터 자동 탐지·원클릭 분할 + 저장
+  /api/scan/*       MoGe-2 / VGGT 3D 복원 + SAM 2.1 영역 분할·CLIP 분류 + 저장
   /api/gaze/*       GPU L2CS-Net 다인원·다중카메라 실시간 시선 추적 · 보정 · 영상 분석
   /ws/gaze          실시간 다인원 3D 상태 + 프리뷰 스트리밍 WebSocket
   /scenes/*         저장된 3D 부스 장면(JSON + 포인트 클라우드 + 포스터 썸네일)
@@ -43,6 +43,10 @@ for p in (ROOT / "booth_vision" / "scan", ROOT / "booth_vision" / "common", ROOT
         sys.path.insert(0, str(p))
 
 import web_scene
+import area_labels
+import area_tools
+from capture_views import select_views
+import interest_areas
 from board_scene import load_scene
 
 _A = None
@@ -94,7 +98,12 @@ def zone_list(st: dict) -> list[dict]:
         out.append({
             "i": i,
             "name": o["name"],
-            "kind": o.get("kind", "포스터"),
+            "kind": o.get("kind", "영역"),
+            "category": o.get("category", "안내물" if o.get("kind", "").startswith("포스터") else area_labels.UNKNOWN),
+            "members": o.get("members", 1),
+            "options": o.get("options", []),
+            "outline": area_tools.outlines(o.get("mask")),
+            "similar": area_tools.similar(st["objects"], i),
             "x": round(float(o["x"]), 1),
             "y": round(float(o["y"]), 1),
             "d": round(float(o["d"]), 1),
@@ -201,6 +210,8 @@ def view(st: dict, extra: dict | None = None) -> dict:
         "w": img.shape[1],
         "h": img.shape[0],
         "zones": zone_list(st),
+        "categories": area_labels.CATEGORIES,
+        "capture": st.get("capture"),
         "camera": st.get("origin_px"),
         "stand": st.get("stand_px"),
         "stand_cm": st.get("stand_cm"),
@@ -238,11 +249,14 @@ def _restore_scan(files):
     scan = A()
     mode = "MoGe-2"
     notice = ""
+    has_video = False
+    capture = {"sampled": 1, "used": 1, "reference": 1, "advice": "사진 한 장의 깊이는 추정치입니다. 실제 너비로 크기를 맞춰 주세요."}
     with tempfile.TemporaryDirectory(prefix="eyeview_scan_") as tmp:
         paths = []
         for i, f in enumerate(files):
             ext = Path(f.filename or "").suffix.lower()
             if ext in scan.VIDEO_EXT:
+                has_video = True
                 folder = Path(tmp) / str(i)
                 folder.mkdir()
                 video = folder / ("input" + ext)
@@ -266,6 +280,7 @@ def _restore_scan(files):
                 break
 
         if paths:
+            paths, capture = select_views(paths, video=has_video)
             with Image.open(paths[0]) as image:
                 photo = np.array(image.convert("RGB"))
         st = None
@@ -275,7 +290,8 @@ def _restore_scan(files):
                 mode = "VGGT 다중시점"
             except Exception as exc:
                 cause = "GPU 메모리 부족" if isinstance(exc, torch.cuda.OutOfMemoryError) else "다중시점 정합 실패"
-                notice = f"{cause} · 첫 화면 한 장으로 전환 · "
+                capture.update(used=1, advice=f"{cause}로 기준 화면 한 장을 사용했습니다. 실제 너비로 크기를 맞춰 주세요.")
+                notice = f"{cause} · 기준 화면 한 장으로 전환 · "
                 print(f"[scan] VGGT fallback ({type(exc).__name__})", flush=True)
         if st is None:
             st, _ = scan.analyze(photo, scan.new_state(), web=True)
@@ -284,9 +300,11 @@ def _restore_scan(files):
         raise ValueError("깊이를 추정하지 못했습니다. 조명과 초점을 확인하고 정면 사진으로 다시 시도하세요.")
     st["stand_px"] = st["stand_cm"] = None
     st["extra_cams"] = []
+    st["capture"] = capture
     result = view(st, {
         "cloud": {**(cloud(st) or {}), "mesh": web_scene.depth_mesh(st, booth=False)},
         "mode": mode,
+        "guides": area_tools.guides(st["img"]),
         "device": scan.DEVICE,
     })
     result["msg"] = f"{notice}{mode} 3D 복원 완료 · {time.perf_counter() - t0:.1f}초 · 정면 카메라 위치를 클릭하세요"
@@ -294,8 +312,24 @@ def _restore_scan(files):
     return result
 
 
+def _manual_area(st, mask, geometry, method):
+    candidate = {"mask": mask, "bbox": cv2.boundingRect(mask.astype(np.uint8))}
+    interest_areas.classify(st["img"], [candidate])
+    category = candidate.get("category", area_labels.UNKNOWN)
+    if category == area_labels.BACKGROUND:
+        category = area_labels.UNKNOWN
+    names = {o["name"] for o in st["objects"]}
+    i = len(names) + 1
+    while f"영역 {i:02d}" in names:
+        i += 1
+    obj = dict(geometry, name=f"영역 {i:02d}", kind=method, category=category, mask=mask, planar=True)
+    obj.update({k: candidate[k] for k in ("options", "feature") if k in candidate})
+    st["objects"].append(obj)
+    return obj
+
+
 def _add_sam_poster(st: dict, x: int, y: int) -> dict:
-    """SAM 2.1 단 한 번의 클릭으로 포스터 영역과 3D 크기를 자동 추출."""
+    """SAM 2.1 클릭으로 대상의 영역과 3D 크기를 추정."""
     if not st["sam_ready"]:
         A().sam().set_image(st["img"])
         st["sam_ready"] = True
@@ -310,29 +344,36 @@ def _add_sam_poster(st: dict, x: int, y: int) -> dict:
             best_m = m
             break
     if best_m is None:
-        best_m = masks[int(np.argmax(scores))].astype(bool)
+        raise ValueError("대상이 불분명합니다. 박스를 그려 범위를 지정하세요.")
     s = A().summarize(st, best_m, poster=True)
     if s is None:
         raise ValueError("선택한 영역의 3D 깊이를 얻지 못했습니다. 조금 다른 곳을 눌러주세요.")
-    n = sum(1 for o in st["objects"] if o.get("kind") != "카메라") + 1
-    st["objects"].append({"name": f"포스터 {n}", "kind": "포스터(AI)", "mask": best_m, **s})
-    return st["objects"][-1]
+    return _manual_area(st, best_m, s, "영역(클릭)")
 
 
-def _add_box_poster(st: dict, x0: int, y0: int, x1: int, y1: int) -> dict:
+def _add_box_poster(st: dict, x0: int, y0: int, x1: int, y1: int, snap=False) -> dict:
     H, W = st["valid"].shape
     xa, xb = max(0, min(int(x0), int(x1))), min(W, max(int(x0), int(x1)))
     ya, yb = max(0, min(int(y0), int(y1))), min(H, max(int(y0), int(y1)))
     if xb - xa < 8 or yb - ya < 8:
         raise ValueError("박스를 조금 더 크게 드래그해주세요.")
+    if snap:
+        if not st["sam_ready"]:
+            A().sam().set_image(st["img"])
+            st["sam_ready"] = True
+        box = (xa, ya, xb, yb)
+        masks, scores, _ = A().sam().predict(box=np.asarray(box, np.float32), multimask_output=True)
+        snapped = area_tools.snap_mask(masks, scores, box)
+        if snapped is not None:
+            size = A().summarize(st, snapped, poster=True)
+            if size is not None:
+                return _manual_area(st, snapped, size, "영역(자석)")
     m = np.zeros((H, W), dtype=bool)
     m[ya:yb, xa:xb] = True
     s = A().summarize(st, m, poster=True)
     if s is None:
         raise ValueError("드래그한 영역의 3D 깊이 점이 부족합니다.")
-    n = sum(1 for o in st["objects"] if o.get("kind") != "카메라") + 1
-    st["objects"].append({"name": f"포스터 {n}", "kind": "포스터(박스)", "mask": m, **s})
-    return st["objects"][-1]
+    return _manual_area(st, m, s, "영역(박스)")
 
 
 def zones_from_centers(st: dict, centers_px: list[tuple[int, int]], h: float = 90.0) -> list[dict]:
@@ -360,6 +401,8 @@ def scan_point(p: dict):
     st = S["st"]
     if st is None:
         raise HTTPException(400, "먼저 부스 사진을 올려주세요.")
+    if _scan_lock.locked():
+        raise HTTPException(409, "공간 분석이 끝난 뒤 다시 시도하세요.")
     kind = p.get("kind", "camera")
     try:
         if kind == "camera":
@@ -400,7 +443,18 @@ def scan_point(p: dict):
         elif kind == "box":
             if st["frame"] is None:
                 raise HTTPException(400, "카메라 자리를 먼저 찍어주세요.")
-            _add_box_poster(st, int(p["x0"]), int(p["y0"]), int(p["x1"]), int(p["y1"]))
+            replace = p.get("replace")
+            if replace is not None and (type(replace) is not int or not 0 <= replace < len(st["objects"])):
+                raise HTTPException(400, "수정할 영역을 다시 선택하세요.")
+            obj = _add_box_poster(st, int(p["x0"]), int(p["y0"]), int(p["x1"]), int(p["y1"]),
+                                  snap=p.get("snap") is True)
+            if replace is not None:
+                original = st["objects"][replace]
+                obj["name"] = original["name"]
+                obj["category"] = original.get("category", "안내물" if original.get("kind", "").startswith("포스터") else area_labels.UNKNOWN)
+                st["objects"][replace] = st["objects"].pop()
+            msg = "자석으로 윤곽에 맞췄습니다." if obj["kind"] == "영역(자석)" else "그린 사각형을 그대로 사용합니다."
+            return view(st, {"msg": msg})
         elif kind == "poster":
             if st["frame"] is None:
                 raise HTTPException(400, "카메라 자리를 먼저 찍어주세요.")
@@ -457,6 +511,35 @@ def framed_posters(st: dict) -> list[dict]:
     return [m for m in candidates if any(
         other is not m and abs(other["bbox"][1]-m["bbox"][1]) < .22*m["bbox"][3]
         and .78 < other["bbox"][3]/m["bbox"][3] < 1.28 for other in candidates)]
+
+
+@app.post("/api/scan/areas")
+async def scan_areas(fine: bool = False):
+    """Scan a mixed space without changing the compatibility poster-only route."""
+    if _scan_lock.locked():
+        raise HTTPException(409, "공간 분석이 진행 중입니다.")
+    async with _scan_lock:
+        st = S["st"]
+        if st is None or st["frame"] is None:
+            raise HTTPException(400, "먼저 사진에서 카메라 위치를 선택하세요.")
+        t0 = time.perf_counter()
+
+        def detect():
+            return interest_areas.detect(A(), st, framed_posters(st), fine=fine)
+
+        try:
+            items, classified = await run_in_threadpool(detect)
+        except torch.cuda.OutOfMemoryError:
+            raise HTTPException(503, "GPU 메모리가 부족합니다. 추적을 중지하거나 개별 영역을 클릭해 주세요.")
+        except Exception as e:
+            err(e)
+        if not items:
+            raise HTTPException(400, "확실한 후보를 찾지 못했습니다. 대상을 직접 클릭하거나 박스를 그려 주세요.")
+        st["objects"] = items
+        st["centers_px"] = []
+        count = sum(o["category"] != area_labels.UNKNOWN for o in items)
+        note = f"{count}개 분류 제안" if classified else "분류 모델 없음 · 직접 분류해 주세요"
+        return view(st, {"msg": f"영역 {len(items)}개 · {note} · {time.perf_counter()-t0:.1f}초"})
 
 
 @app.post("/api/scan/auto_posters")
@@ -591,9 +674,13 @@ def scan_quick_preset(p: dict):
 def scan_save(p: dict):
     st = S["st"]
     if st is None or not st["objects"]:
-        raise HTTPException(400, "포스터 구역을 먼저 만들어주세요.")
+        raise HTTPException(400, "관심 영역을 먼저 지정하세요.")
     edits = p.get("zones") or []
     names = p.get("names") or []
+    try:
+        categories = area_tools.categories_for_save(p.get("categories"), len(st["objects"]))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
     for i, o in enumerate(st["objects"]):
         if i < len(names) and str(names[i]).strip():
             o["name"] = str(names[i]).strip()
@@ -607,7 +694,9 @@ def scan_save(p: dict):
 
     obj_names = [o["name"] for o in st["objects"]]
     if len(set(obj_names)) != len(obj_names):
-        raise HTTPException(400, "포스터 구역 이름이 겹칩니다.")
+        raise HTTPException(400, "영역 이름이 겹칩니다.")
+    if any(name.upper().startswith("CAM") or name == "카메라" for name in obj_names):
+        raise HTTPException(400, "CAM으로 시작하는 이름과 카메라는 장치에 사용됩니다. 다른 영역 이름을 사용하세요.")
 
     title = (p.get("title") or "컴에듀니온 부스").strip()
     slug = re.sub(r"[^0-9A-Za-z가-힣_-]+", "_", title)[:40] or "scene"
@@ -624,6 +713,10 @@ def scan_save(p: dict):
     A().export_scene(st)
 
     objs = [{k: float(o.get(k, 0.0)) for k in ("x", "y", "d", "w", "h", "yaw")} | {"name": o["name"]} for o in st["objects"]]
+    for i, obj in enumerate(objs):
+        source = st["objects"][i]
+        default = "안내물" if source.get("kind", "").startswith("포스터") else area_labels.UNKNOWN
+        obj["kind"] = categories[i] if categories else source.get("category", default)
     layout_payload = {"units": "cm", "objects": objs + [c for c in cams_cfg if c["name"] != "CAM0"]}
     (ROOT / "booth_vision" / "booth_layout.json").write_text(
         json.dumps(layout_payload, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -631,7 +724,7 @@ def scan_save(p: dict):
 
     stand = dict(zip("xyd", st["stand_cm"])) if st.get("stand_cm") else None
     out = web_scene.build(A().SCENE_DIR, objs, SCENES / f"{slug}.json", n_pts=55000, title=title, cams=cams_cfg, stand=stand, mesh=web_scene.depth_mesh(st))
-    return {"file": out.name, "msg": f"저장 완료: {title} · 포스터 {len(objs)}개 · 카메라 {len(cams_cfg)}대"}
+    return {"file": out.name, "msg": f"저장 완료: {title} · 영역 {len(objs)}개 · 카메라 {len(cams_cfg)}대"}
 
 
 # ================================================================== 2. 장면 & 시스템 API

@@ -61,7 +61,7 @@ def build(scene_dir, layout_objects, out_json, n_pts=55000, title=None, cams=Non
     for o in layout_objects:
         z = zinfo.get(o["name"], {})
         c = z.get("color", [88, 166, 255])
-        zones.append({"name": o["name"], **{k: round(float(o[k]), 1) for k in ("x", "y", "d", "w", "h")},
+        zones.append({"name": o["name"], **({"kind": o["kind"]} if o.get("kind") else {}), **{k: round(float(o[k]), 1) for k in ("x", "y", "d", "w", "h")},
                       "yaw": round(float(o.get("yaw", 0.0)), 1),
                       "color": "#%02x%02x%02x" % tuple(c),
                       "img": _img_data_url(sd / z["image"]) if z.get("image") and (sd / z["image"]).exists() else None})
