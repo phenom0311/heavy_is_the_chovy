@@ -156,11 +156,14 @@ function editZones(zs) {
     kind.title=z.options?.length ? '추천 순서  '+z.options.join(' · ') : '직접 분류를 입력하세요';
     row.onpointerenter=()=>paint(z);
     row.onpointerleave=()=>paint();
-    row.onfocusin=e=>{
+    row.addEventListener('focusin',e=>{
       row.classList.toggle('suggest',e.target===kind || !!e.target.closest('.kind-options'));
       paint(z);
-    };
-    row.onfocusout=e=>{ if(!row.contains(e.relatedTarget)) row.classList.remove('suggest'); paint(); };
+    });
+    row.addEventListener('focusout',e=>{
+      if(!row.contains(e.relatedTarget)) row.classList.remove('suggest');
+      paint();
+    });
     row.querySelector('.redraw').onclick=()=>{
       if(busy) return;
       setPick('box');
