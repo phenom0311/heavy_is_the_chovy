@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import sys
 import threading
 import time
@@ -83,6 +84,48 @@ class OneEuroVec:
 
 
 # ------------------------------------------------------------------ L2CS-Net + RetinaFace 감지기
+class _CudaForward:
+    """입력 형태별로 추론만 캡처한다. 결과 텐서는 다음 호출 전까지 사용한다."""
+
+    def __init__(self, forward, limit=2):
+        self.forward = forward
+        self.graphs = {}
+        self.limit = limit
+        self.enabled = True
+
+    def __call__(self, x):
+        if not self.enabled or not x.is_cuda:
+            return self.forward(x)
+        key = (x.device, x.dtype, tuple(x.shape), x.stride())
+        if key not in self.graphs:
+            if len(self.graphs) >= self.limit:
+                return self.forward(x)
+            try:
+                stream = torch.cuda.Stream(device=x.device)
+                stream.wait_stream(torch.cuda.current_stream(x.device))
+                with torch.cuda.stream(stream):
+                    buf = x.clone()
+                    for _ in range(3):
+                        self.forward(buf)
+                stream.synchronize()
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=stream, capture_error_mode="thread_local"):
+                    outputs = self.forward(buf)
+                self.graphs[key] = (graph, buf, outputs)
+            except RuntimeError as exc:
+                self.enabled = False
+                print("CUDA graph unavailable:", str(exc).splitlines()[0])
+                return self.forward(x)
+        graph, buf, outputs = self.graphs[key]
+        try:
+            buf.copy_(x)
+            graph.replay()
+        except RuntimeError:
+            self.enabled = False
+            return self.forward(x)
+        return outputs
+
+
 class L2CSDetector:
     """안전한 배치 L2CS-Net + RetinaFace 추론기 (CUDA:0 / CPU 자동 지원)."""
 
@@ -108,6 +151,11 @@ class L2CSDetector:
             self.model.half().to(memory_format=torch.channels_last)
 
         self.detector = RetinaFace(gpu_id=0) if self.use_cuda else RetinaFace()
+        # 동적 얼굴 선택과 전후처리는 기존 경로에서 실행한다. 재사용 버퍼는 detect 잠금으로 보호한다.
+        if self.use_cuda and os.getenv("EYEVIEW_CUDA_GRAPHS", "1") != "0":
+            if hasattr(self.detector, "model"):
+                self.detector.model = _CudaForward(self.detector.model)
+            self.model = _CudaForward(self.model, limit=4)
         self.softmax = nn.Softmax(dim=1)
         self.idx_tensor = torch.arange(90, dtype=torch.float32, device=self.device)
         self.mean = torch.tensor([0.485, 0.456, 0.406], device=self.device).view(1, 3, 1, 1)
@@ -194,9 +242,7 @@ _FACE_3D_CM = np.array([
 
 def estimate_head_pnp_and_pose(box: np.ndarray, landmarks: np.ndarray | None, W: int, H: int, fx: float,
                                face_cm: float = 16.0, flip_x: bool = False, flip_y: bool = False):
-    """RetinaFace 5점 랜드마크 solvePnP(6DoF) + 얼굴 박스 높이 블렌딩으로
-    고개 회전에 불변인 3D 머리 위치(cm)와 3D 머리 자세(head_yaw, head_pitch)를 추정.
-    """
+    """얼굴 폭 가정과 검출 상자로 머리 위치를 추정한다. PnP는 머리 방향에만 사용한다."""
     x1, y1, x2, y2 = box
     bw = max(float(x2 - x1), 1.0)
     bh = max(float(y2 - y1), 1.0)
@@ -237,16 +283,22 @@ def estimate_head_local(box: np.ndarray, W: int, H: int, fx: float, face_cm: flo
 
 
 def gaze_local_angles(p0: float, p1: float, flip_x: bool = False, flip_y: bool = False,
-                      head_yaw: float | None = None, head_pitch: float | None = None) -> tuple[float, float]:
-    """L2CS 시선 각도 변환 (고개 기울임 시 눈 반사 보상을 해치지 않도록 pitch 혼합 제거,
-    52° 이상 극단적 측면 회전에서만 PnP 머리 방향으로 래핑 보정)."""
+                      head_yaw: float | None = None, head_pitch: float | None = None, side_assist: bool = False) -> tuple[float, float]:
+    """극단적인 측면에서만 선택적으로 같은 방향의 머리 자세를 보조 신호로 쓴다."""
     dx = -math.sin(p0) * math.cos(p1)
     dy = -math.sin(p1)
     dz = -math.cos(p0) * math.cos(p1)
     sx = 1.0 if flip_x else -1.0
     sy = 1.0 if flip_y else -1.0
     gy, gp = angles_of(np.array([sx * dx, sy * dy, dz], float))
-    if head_yaw is not None and abs(gy) > 52.0:
+    if (side_assist and head_yaw is not None and head_pitch is not None
+            and 15 <= abs(head_yaw) <= 75 and abs(head_pitch) <= 45
+            and gy * head_yaw > 0 and abs(gy) > 35):
+        # 두 샘플에서 정한 실험값. 정면, 반대 방향 또는 PnP 실패 시 기존 추정 유지.
+        weight = .9 * min(1., (abs(gy) - 35.) / 20.) * min(1., (abs(head_yaw) - 15.) / 5.)
+        gy += weight * (head_yaw - gy)
+        gp += weight * (head_pitch - gp)
+    elif head_yaw is not None and abs(gy) > 52.0:
         w = min(0.45, (abs(gy) - 52.0) / 40.0)
         gy = (1.0 - w) * gy + w * head_yaw
     return gy, gp
@@ -457,7 +509,8 @@ class MultiPersonTracker:
                 continue
             if visible:
                 hit, ang, hit_pt = hit_test_3d(
-                    v.H, v.r, self.objects, tol_deg=self.tol_deg, current_name=v.cur, hyst_deg=2.5
+                    v.H, v.r, self.objects, tol_deg=self.tol_deg,
+                    current_name=v.cur if self.tol_deg > 0 else None, hyst_deg=2.5
                 )
             else:
                 hit, ang, hit_pt = None, 180.0, None
@@ -632,12 +685,13 @@ class GazeService:
 
     def __init__(self):
         self._detector: L2CSDetector | None = None
-        self._det_err: str | None = None
+        self._det_lock = threading.Lock()
         self.tracker = MultiPersonTracker()
         self.cams: list[Cam] = [Cam("CAM0")]
         self.hfovs: list[float] = [70.0]
         self.flips: list[tuple[bool, bool]] = [(False, False)]
         self.face_cm: float = 16.0
+        self.side_assist = False
         self.calibs: dict[str, dict[str, float]] = {}
         self.grabbers: list[_CamGrabber] = []
         self.cam_ids: list[int] = []
@@ -654,9 +708,10 @@ class GazeService:
         self.fps = 0.0
 
     def detector(self) -> L2CSDetector:
-        if self._detector is None:
-            self._detector = L2CSDetector()
-        return self._detector
+        with self._det_lock:
+            if self._detector is None:
+                self._detector = L2CSDetector()
+            return self._detector
 
     def configure_scene(self, zones: list[dict], cams_cfg: list[dict] | None = None, tol_deg: float = 12.0):
         self.tracker.set_objects(zones)
@@ -758,6 +813,7 @@ class GazeService:
 
     def process_frames(self, frames: list[np.ndarray], now: float | None = None, dt: float | None = None,
                        build_preview: bool = True) -> dict[str, Any]:
+        started = time.perf_counter()
         now = time.time() if now is None else now
         det = self.detector()
         obs: list[dict] = []
@@ -781,7 +837,8 @@ class GazeService:
                 hl, hy, hp = estimate_head_pnp_and_pose(
                     d["box"], d.get("landmarks"), W_img, H_img, fx, self.face_cm, fx_flag, fy_flag
                 )
-                yl, pl = gaze_local_angles(d["p0"], d["p1"], fx_flag, fy_flag, head_yaw=hy, head_pitch=hp)
+                yl, pl = gaze_local_angles(d["p0"], d["p1"], fx_flag, fy_flag, head_yaw=hy, head_pitch=hp,
+                                           side_assist=self.side_assist)
                 Y, P = apply_mapping(cal, yl, pl)
                 Hb, rb = cam.to_booth(hl, Y, P)
                 head_dir = None
@@ -810,7 +867,7 @@ class GazeService:
         with self.state_lock:
             state = self.tracker.step(fused, self.cams[:max(1, len(frames))], now, dt=dt)
             self._sample_job(state, now)
-        return self._publish(state, frames, per_cam_dets, build_preview, det)
+        return self._publish(state, frames, per_cam_dets, build_preview, det, started)
 
     def _sample_job(self, state, now):
         job = self._calib_job or self._verify_job
@@ -831,13 +888,14 @@ class GazeService:
         # 한 프레임에만 결과를 내보내면 WebSocket 전송 주기에 따라 누락된다.
         state.update(self._result)
 
-    def _publish(self, state, frames, per_cam_dets, build_preview, det):
+    def _publish(self, state, frames, per_cam_dets, build_preview, det, started):
         state["fps"] = round(self.fps, 1)
         state["cams"] = [c.name for c in self.cams[:max(1, len(frames))]]
         state["device"] = "CUDA GPU" if det.use_cuda else "CPU"
         if build_preview:
             state["offline_cams"] = [name for name, frame in zip(state["cams"], frames) if frame is None]
             preview = self._render_preview(frames, per_cam_dets, state["people"])
+        state["process_ms"] = round((time.perf_counter() - started) * 1000, 1)
 
         with self._lock:
             if build_preview:

@@ -3,7 +3,7 @@ import unittest
 from unittest.mock import Mock, patch
 import numpy as np
 
-from engine import GazeService, MultiPersonTracker, angular_rms, _CamGrabber
+from engine import GazeService, MultiPersonTracker, angular_rms, _CamGrabber, gaze_local_angles
 from geometry import ray_from_angles
 from multiview import Cam
 
@@ -16,6 +16,28 @@ def observation(x, yaw=0, score=.99, depth=160):
 
 
 class TrackingTests(unittest.TestCase):
+    def test_strict_border_disables_sticky_target(self):
+        # 직전 구역의 가장자리 바깥 약 1도로 옮겨도 0도 판정에서는 즉시 제외한다.
+        tracker = MultiPersonTracker([ZONE], tol_deg=0)
+        for i in range(26):
+            state = tracker.step([observation(0, yaw=5)], [], i/30)
+        self.assertEqual(state["people"][0]["looking_at"], "A")
+        for i in range(26, 86):
+            state = tracker.step([observation(0, yaw=6.3)], [], i/30)
+        self.assertIsNone(state["people"][0]["looking_at"])
+        self.assertIsNone(state["people"][0]["hit_cm"])
+        self.assertTrue(all(abs(h["p"][0]) <= 15 for h in state["heatmap"]))
+
+    def test_profile_guard_and_symmetry(self):
+        for gy, hy in [(15, 27), (60, None), (55, -31), (50, 7), (50, 80)]:
+            args = (np.radians(gy), np.radians(3), False, False, hy, 6)
+            np.testing.assert_allclose(gaze_local_angles(*args), gaze_local_angles(*args, side_assist=True))
+        for sign in (-1, 1):
+            y, p = gaze_local_angles(np.radians(60*sign), np.radians(10), head_yaw=30*sign,
+                                     head_pitch=0, side_assist=True)
+            self.assertTrue(30 < y*sign < 60)
+            self.assertTrue(0 < p < 10)
+
     def test_jitter_ignores_ray_length(self):
         ray = np.array([.05, 0, -.99])
         self.assertLess(angular_rms([ray, ray*2]), .00001)
