@@ -169,6 +169,8 @@ input[type=checkbox],input[type=range]{accent-color:var(--acc);margin:0;min-heig
 #resetBtn{border:0;color:var(--mut);padding:1px;font-size:12px}
 .roster,.path,.flows{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
 .person{font:500 18px/1.1 var(--mono);font-variant-numeric:tabular-nums;border:0;border-bottom:2px solid transparent;color:var(--mut);border-radius:0;padding:3px 9px;min-height:28px}
+.roster:has(:nth-child(7)){display:grid;grid-template-columns:repeat(8,minmax(0,1fr));gap:3px}
+.roster:has(:nth-child(7)) .person{padding-inline:0;font-size:16px}
 .person.on{border-bottom-color:var(--txt);font-weight:700;color:var(--txt)}
 .visitors .sec-h{margin-bottom:10px}
 .live-rail .focus{min-height:172px;border:0;padding-bottom:0;position:relative}

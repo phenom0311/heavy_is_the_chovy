@@ -165,6 +165,7 @@ export class BoothViewer3D {
     this.camera.aspect = (w-inset)/h;
     if(inset) this.camera.setViewOffset(w-inset,h,0,0,w,h);
     this.camera.updateProjectionMatrix();
+    this.labelUnit=2/(h*this.camera.projectionMatrix.elements[5]);
     this.renderer.setSize(w, h, false);
     if (this.sceneData && this.preset) this.fitView();
   }
@@ -186,7 +187,7 @@ export class BoothViewer3D {
   setScene(s) {
     this.sceneData = s;
     this.standMarker=null;
-    this.extraDistance=0;
+    this.crowdBounds=null;
     this.preset = 'iso';
     this.setOrbit(false);
     this._clear(this.cloudGroup);
@@ -453,12 +454,40 @@ export class BoothViewer3D {
     const ys = zs.flatMap(z => [z.y - z.h / 2, z.y + z.h / 2]);
     const cx = (Math.min(...xs) + Math.max(...xs)) / 2;
     const span = Math.max(235, Math.max(...xs)-Math.min(...xs));
-    const distance = Math.max(405, 170+span*1.05/Math.max(.35,this.camera.aspect), (Math.max(...ys)-this.floorY)*2.12)+this.extraDistance;
+    const distance = Math.max(405, 170+span*1.05/Math.max(.35,this.camera.aspect), (Math.max(...ys)-this.floorY)*2.12);
     const side=this.review && this.preset==='iso';
     const center = new THREE.Vector3(cx, (Math.max(...ys)+this.floorY)*.5+9, side?44:84);
-    this.controls.target.copy(center);
     const offset = this.preset === 'top' ? [0,1,.04] : this.preset === 'front' ? [0,.035,1] : side ? [.76,.49,.66] : [.25,.46,.89];
-    this.camera.position.copy(center).addScaledVector(new THREE.Vector3(...offset).normalize(),side && this.camera.aspect>1.15 ? distance*.92 : distance);
+    const axis=new THREE.Vector3(...offset).normalize();
+    let radius=side && this.camera.aspect>1.15 ? distance*.92 : distance;
+    if(this.crowdBounds){
+      // Project the board, ID labels and feet into the actual camera frustum.
+      // The effective aspect already excludes the live video pane.
+      const crowd=this.crowdBounds.clone().expandByVector(new THREE.Vector3(16,32,16));
+      crowd.min.y=Math.min(crowd.min.y,this.floorY);
+      const wall=new THREE.Box3(
+        new THREE.Vector3(Math.min(...xs)-12,this.floorY,Math.min(...zs.map(z=>z.d))-5),
+        new THREE.Vector3(Math.max(...xs)+12,Math.max(...ys)+28,Math.max(...zs.map(z=>z.d))+5)
+      );
+      const aim=wall.clone().union(crowd).getCenter(new THREE.Vector3());
+      center.copy(aim);
+      const right=new THREE.Vector3().crossVectors(this.camera.up,axis).normalize();
+      const up=new THREE.Vector3().crossVectors(axis,right);
+      const tan=Math.tan(THREE.MathUtils.degToRad(this.camera.fov/2));
+      const delta=new THREE.Vector3();
+      for(const box of [wall,crowd]){
+        for(const x of [box.min.x,box.max.x]) for(const y of [box.min.y,box.max.y])
+          for(const z of [box.min.z,box.max.z]){
+            delta.set(x,y,z).sub(center);
+            const along=delta.dot(axis);
+            radius=Math.max(radius,along+Math.abs(delta.dot(right))/(tan*this.camera.aspect*.90),
+              along+Math.abs(delta.dot(up))/(tan*.79));
+          }
+      }
+    }
+    this.controls.maxDistance=Math.max(1200,radius*1.2);
+    this.controls.target.copy(center);
+    this.camera.position.copy(center).addScaledVector(axis,radius);
     this.controls.update();
   }
 
@@ -519,12 +548,27 @@ export class BoothViewer3D {
   }
 
   updateLive(people = [], heatmap = [], jump = false) {
-    if (this.preset && this.sceneData) {
-      const extra = Math.max(0,...people.map(p=>Math.max(p.pos_cm[2]-205,Math.abs(p.pos_cm[0])-144)));
-      if(extra>this.extraDistance+12){
-        this.extraDistance=Math.ceil(extra/30)*30;
-        this.fitView();
+    if(this.sceneData){
+      // Grow in discrete steps. A manual orbit/zoom keeps control until a preset is chosen.
+      const visible=people.filter(p=>p.visible!==false);
+      let refit=false;
+      if(!people.length && this.crowdBounds){
+        this.crowdBounds=null;
+        refit=true;
       }
+      if(!this.crowdBounds && visible.some(({pos_cm:[x,y,d]})=>d>205 || Math.abs(x)>144 || Math.abs(y)>75))
+        this.crowdBounds=new THREE.Box3();
+      if(this.crowdBounds){
+        const v=new THREE.Vector3();
+        for(const p of visible){
+          v.fromArray(p.pos_cm);
+          if(this.crowdBounds.containsPoint(v)) continue;
+          this.crowdBounds.expandByPoint(v.clone().addScalar(-20));
+          this.crowdBounds.expandByPoint(v.addScalar(20));
+          refit=true;
+        }
+      }
+      if(refit && this.preset) this.fitView();
     }
     if(this.standMarker) this.standMarker.visible=!people.some(p=>p.visible!==false);
     const lookedCounts = new Map();
@@ -583,7 +627,8 @@ export class BoothViewer3D {
         hitRing.add(hitGlow);
 
         const badge = makeSpriteLabel(String(p.id).padStart(2,'0'), '#fffef9', '#201f1d', 31);
-        badge.scale.multiplyScalar(1.62);
+        badge.material.sizeAttenuation=false;
+        badge.center.set(.5,-.14);
         const dropLine=new THREE.Line(
           new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(),new THREE.Vector3(0,-1,0)]),
           new THREE.LineDashedMaterial({color:0x383835,dashSize:.024,gapSize:.025,transparent:true,opacity:.44})
@@ -705,7 +750,9 @@ export class BoothViewer3D {
       n.footRing.material.opacity=n.id===this.selectedId ? .8 : .3;
       n.footRing.position.set(a.x,this.floorY+.65,a.z);
       n.footRing.scale.setScalar((this.anonymous ? 1.52 : Math.max(1.45,(a.y-this.floorY)/65))+.044*Math.sin(3*t));
-      n.badge.position.set(a.x,a.y+(this.anonymous ? 24 : Math.max(20,(a.y-this.floorY)*.17)),a.z);
+      const px=n.id===this.selectedId ? 26 : this.visitorNodes.size>5 ? 19 : 23;
+      n.badge.scale.set(px*1.15*this.labelUnit,px*this.labelUnit,1);
+      n.badge.position.set(a.x,a.y+(this.anonymous ? 13 : Math.max(5,(a.y-this.floorY)*.084)),a.z);
       const line=n.rayLine.geometry.attributes.position;
       line.setXYZ(0,a.x,a.y,a.z); line.setXYZ(1,b.x,b.y,b.z);
       line.needsUpdate=true;
