@@ -7,6 +7,15 @@ import { avatar } from './visitor.js';
 import { surface, floorPlane, beam } from './exhibit.js';
 import { OrbitControls } from '/vendor/OrbitControls.js';
 
+// 선택한 포스터 판정값과 독립적인 표시 좌표. 3D와 평면도에서 같은 점을 쓴다.
+export function boardPoint(board,person) {
+  if(!board || !person?.ray || person.visible===false || person.ray[2]>=-.01) return null;
+  const k=(board.d-person.pos_cm[2])/person.ray[2];
+  if(k<=0 || k>800) return null;
+  const [x,y]=person.pos_cm.map((v,i)=>v+person.ray[i]*k);
+  return {x,y,inside:Math.abs(x-board.x)<=board.w/2 && Math.abs(y-board.y)<=board.h/2};
+}
+
 function makeSpriteLabel(text, color = '#252520', bg = null, fontSize = 34) {
   const cv = document.createElement('canvas');
   const ctx = cv.getContext('2d');
@@ -136,6 +145,7 @@ export class BoothViewer3D {
 
     this.zoneMeshes = new Map();
     this.visitorNodes = new Map();
+    this.anonymous = true;
     this.glowTex = makeGlowTex();
     this.floorY = -85;
     this.showHeatmap = true;
@@ -226,17 +236,21 @@ export class BoothViewer3D {
       this.cloudGroup.add(cloudPts);
     }
 
-    // 두 샘플의 평면 보기에서만 뒷벽을 표시한다. 복원 점군과 겹치지 않는다.
-    this.reviewWall=null;
-    const prints=zs.filter(z=>!z.cam && z.img);
-    if(!s.mesh && prints.length && prints.every(z=>!z.yaw && !z.art)){
-      const a=Math.min(...prints.map(z=>z.x-z.w/2));
-      const b=Math.max(...prints.map(z=>z.x+z.w/2));
-      this.reviewWall=new THREE.Group();
-      this.reviewWall.position.set((a+b)/2,0,Math.min(...prints.map(z=>z.d)));
-      this._partition(this.reviewWall,b-a+24,this.floorY,Math.max(...prints.map(z=>z.y+z.h/2))+26);
-      this.reviewWall.visible=false;
-      this.envGroup.add(this.reviewWall);
+    // 정합한 게시판은 한 장의 고정 텍스처다. 포스터는 아래에서 경계만 그린다.
+    if(s.board) {
+      const b=s.board, board=new THREE.Group();
+      board.position.set(b.x,b.y,b.d);
+      const tex=this.texLoader.load(b.img);
+      tex.colorSpace=THREE.SRGBColorSpace;
+      tex.anisotropy=Math.min(8,this.renderer.capabilities.getMaxAnisotropy());
+      const surface=new THREE.Mesh(new THREE.PlaneGeometry(b.w,b.h),
+        new THREE.MeshBasicMaterial({map:tex}));
+      const frame=new THREE.Mesh(new THREE.BoxGeometry(b.w+2,b.h+2,3),
+        new THREE.MeshBasicMaterial({color:0x494a45}));
+      frame.position.z=-1.6;
+      board.add(frame,surface);
+      this._partition(board,b.w+28,this.floorY-b.y,b.h/2+22);
+      this.envGroup.add(board);
     }
 
     // 3. 포스터 3D 구역
@@ -259,7 +273,7 @@ export class BoothViewer3D {
       g.add(fillMesh);
 
       let imgMesh = null;
-      if (z.img && !s.mesh) {
+      if (z.img && !s.mesh && !s.board) {
         const tex = this.texLoader.load(z.img);
         tex.colorSpace = THREE.SRGBColorSpace;
         const imgMat = new THREE.MeshBasicMaterial({
@@ -296,7 +310,7 @@ export class BoothViewer3D {
       glowFrame.position.z = 1.0;
       g.add(glowFrame);
 
-      const label = makeSpriteLabel(z.name);
+      const label = s.board ? makeSpriteLabel(z.name,'#ffffff','#22221e',31) : makeSpriteLabel(z.name);
       label.scale.multiplyScalar(1.52);
       const pool = new THREE.Mesh(new THREE.PlaneGeometry(z.w*2,Math.max(135,z.h*2)),
         new THREE.MeshBasicMaterial({color,map:this.glowTex,transparent:true,depthWrite:false,
@@ -307,7 +321,11 @@ export class BoothViewer3D {
       const wash = new THREE.Sprite(new THREE.SpriteMaterial({color,map:this.glowTex,
         transparent:true,blending:THREE.AdditiveBlending,depthWrite:false,opacity:.1}));
       wash.scale.set(z.w*2.4,z.h*1.9,1); wash.position.z=-4; g.add(wash);
-      label.position.set(0, z.h / 2 + 12, 2);
+      label.position.set(0, s.board ? s.board.y+s.board.h/2+10-z.y : z.h/2+12, 2);
+      if(s.board){
+        fillMesh.position.z=.2;
+        pool.visible=wash.visible=false;
+      }
       g.add(label);
 
       this.zoneGroup.add(g);
@@ -430,6 +448,7 @@ export class BoothViewer3D {
       this.controls.update();
       return;
     }
+    if(this.sceneData.board) zs.push(this.sceneData.board);
     const xs = zs.flatMap(z => [z.x - z.w / 2, z.x + z.w / 2]).concat([0]);
     const ys = zs.flatMap(z => [z.y - z.h / 2, z.y + z.h / 2]);
     const cx = (Math.min(...xs) + Math.max(...xs)) / 2;
@@ -443,10 +462,16 @@ export class BoothViewer3D {
     this.controls.update();
   }
 
+  setAnonymous(value,people,heatmap) {
+    this.anonymous=value;
+    this._clear(this.peopleGroup);
+    this.visitorNodes.clear();
+    this.updateLive(people,heatmap,true);
+  }
+
   setReview(enabled) {
     this.setOrbit(false);
     this.review=enabled;
-    if(this.reviewWall) this.reviewWall.visible=enabled && !this.showCloud;
     if (this.preset==='iso') this.fitView();
   }
 
@@ -484,7 +509,6 @@ export class BoothViewer3D {
 
   setCloudVisible(v) {
     this.showCloud = v;
-    if(this.reviewWall) this.reviewWall.visible=this.review && !v;
     this.cloudGroup.visible = v;
     this.cloudGroup.children.forEach(c => { c.visible = v; });
   }
@@ -531,7 +555,7 @@ export class BoothViewer3D {
       let node = this.visitorNodes.get(p.id);
       if (!node) {
         const g = new THREE.Group();
-        const body = avatar(p.id);
+        const body = avatar(p.id,this.anonymous);
         const contact = new THREE.Mesh(new THREE.PlaneGeometry(70,54),
           new THREE.MeshBasicMaterial({map:this.glowTex,transparent:true,opacity:.51,color:0x221f18,depthWrite:false}));
         contact.rotation.x=-Math.PI/2;
@@ -549,7 +573,7 @@ export class BoothViewer3D {
         const gazeCone = beam();
 
         const hitRing = new THREE.Mesh(
-          new THREE.RingGeometry(4.5, 8.5, 24),
+          new THREE.RingGeometry(2.5, 4.1, 32),
           new THREE.MeshBasicMaterial({ color: 0xf5b041, side: THREE.DoubleSide, transparent: true, opacity: 0.9 })
         );
         const hitGlow = new THREE.Sprite(new THREE.SpriteMaterial({
@@ -600,8 +624,13 @@ export class BoothViewer3D {
         geo.attributes.position.needsUpdate=geo.attributes.color.needsUpdate=true;
       }
       const on = !!zone && !!p.hit_cm && p.visible !== false;
-      if (on) node.target.set(...p.hit_cm);
-      else node.target.copy(node.to).addScaledVector(new THREE.Vector3(...(p.ray || [0,0,-1])),130);
+      // 허용각으로 선택된 경계점이 광선의 실제 교점처럼 보이지 않게 한다.
+      const ray=new THREE.Vector3(...(p.ray || [0,0,-1])).normalize();
+      const b=this.sceneData?.board;
+      const point=boardPoint(b,p);
+      if(point) node.target.set(point.x,point.y,b.d);
+      else if(on) node.target.set(...p.hit_cm);
+      else node.target.copy(node.to).addScaledVector(ray,130);
       if (node.initial) node.end.copy(node.target);
       node.initial = false;
       node.headDir=p.head_dir;
@@ -610,7 +639,7 @@ export class BoothViewer3D {
       node.rayLine.material.color.copy(col);
       node.gazeCone.material.uniforms.tint.value.copy(col);
       node.gazeCone.material.uniforms.strength.value=on ? .95 : .18;
-      node.hitRing.visible=on;
+      node.hitRing.visible=!!(on || point?.inside);
       node.hitRing.rotation.y = THREE.MathUtils.degToRad(zone?.z.yaw || 0);
       node.hitRing.material.color.copy(col);
       node.hitGlow.material.color.copy(col);
@@ -652,7 +681,8 @@ export class BoothViewer3D {
       z.wash.material.opacity=.03+.13*v;
       z.pool.material.opacity=.02+.12*v;
       z.glowFrame.material.opacity=v*(.58+.2*Math.sin(3*t));
-      z.lineMat.opacity=.24+.76*v;
+      z.lineMat.opacity=(this.sceneData?.board ? .6 : .24)+.4*v;
+      if(this.sceneData?.board) z.fillMat.opacity=.03+.15*v;
     }
     for(const n of this.visitorNodes.values()) {
       const a=n.start.lerp(n.to,alpha), b=n.end.lerp(n.target,alpha);
