@@ -255,10 +255,14 @@
 
     <div class="stream-meter" id="streamMeter" hidden>
       <span id="streamTime"></span>
-      <progress id="streamProgress" aria-label="실시간 검사 진행률"></progress>
+      <div class="stream-track">
+        <div id="streamBands" class="tl" aria-hidden="true"></div>
+        <progress id="streamProgress" aria-label="실시간 검사 진행률"></progress>
+      </div>
       <span id="streamCount"></span>
       <button id="showStream" class="mini" aria-pressed="false">원본 보기</button>
       <button id="checkReport" class="mini" hidden>순서 비교 ↗</button>
+      <span id="streamKey" class="gap-label" hidden>연속 응시 추정 · 누적 시간에서 제외</span>
     </div>
     <div class="timeline" id="tlCard" hidden>
       <div class="tl-row" id="tlRow">
@@ -275,6 +279,7 @@
         </select>
         <button class="mini" id="showVideo" aria-pressed="false">원본 보기</button>
       </div>
+      <div id="gapKey" class="gap-label" hidden>빗금은 연속 응시 추정 구간입니다. 누적 시간에서 제외됩니다.</div>
       <div class="alert-strip" id="alertStrip" hidden></div>
     </div>
   </section>
@@ -293,8 +298,9 @@
       <figcaption>선택한 관람객의 시선 교점</figcaption>
     </figure>
     <section class="rail-sec route">
-      <h3>본 순서</h3>
+      <h3 id="pathLabel" title="포스터 안에 시선이 0.3초 이상 머물러야 응시로 확인합니다.">본 순서</h3>
       <div class="path" id="path"></div>
+      <span id="coverage" hidden></span>
     </section>
     <section class="rail-sec ranks">
       <div class="sec-h"><h3>포스터 순위</h3><span class="sub">누적 응시 시간</span></div>
@@ -344,14 +350,15 @@
 
     <div class="report-kpis" id="reportKpis"></div>
     <section class="report-pane" id="orderCheck" hidden>
-      <h3>촬영 순서와 판정 비교</h3>
-      <div class="compare-row"><span>촬영 순서</span><strong id="orderExpected"></strong></div>
-      <div class="compare-row"><span>0.3초 이상 응시</span><strong id="orderObserved"></strong></div>
-      <p class="note">각 포스터를 보기 시작한 시각은 기록되지 않았습니다. 순서는 비교할 수 있지만, 프레임별 적중률은 알 수 없습니다.</p>
+      <div class="sec-h"><h3 id="reportCoverage"></h3><span class="sub">포스터 안에서 0.3초 이상</span></div>
+      <div class="compare-row"><span>확인된 순서</span><strong id="orderObserved"></strong></div>
+      <div class="compare-row"><span>샘플 기록 순서</span><strong id="orderExpected"></strong></div>
+      <div id="continuity" hidden></div>
+      <p class="note" id="referenceNote">샘플에는 순서만 기록돼 있어 프레임별 적중률을 계산할 수 없습니다.</p>
     </section>
 
     <section class="report-pane">
-      <div class="sec-h"><h3>관람객별로 본 순서</h3><span class="sub">최근 20명 · 가장 오래 본 곳</span></div>
+      <div class="sec-h"><h3>관람객별로 본 순서</h3><span class="sub">최근 20명 · 0.3초 이상 응시 · 가장 오래 본 곳</span></div>
       <div id="reportJourneys"></div>
     </section>
     <div class="report-grid">

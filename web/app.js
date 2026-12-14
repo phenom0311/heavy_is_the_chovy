@@ -1,5 +1,6 @@
 // EyeView (아이뷰) — 실시간 3D 다인원 시선 추적 · 정확도 검증 · 전시 통계
 import { BoothViewer3D } from './viewer3d.js';
+import { VisitLog } from './visits.js';
 
 import { artwork } from './exhibit.js';
 import { boardPoint } from './viewer3d.js';
@@ -259,6 +260,7 @@ function resetLocalStats() {
     fps: 0,
   };
   state.selectedId = null;
+  state.visits=new VisitLog(state.scene?.board,products());
   state.journeys.clear();
   viewer.updateLive([],[]);
   renderDashboard();
@@ -407,6 +409,7 @@ function applyLivePayload(d) {
   const {preview: frame, ...stats} = d;
   state.liveState = stats;
   remember(stats.people||[]);
+  state.visits.observe(noSignal ? [] : stats.people||[],stats.t??performance.now()/1000);
   viewer.updateLive(noSignal ? [] : (d.people || []), d.heatmap || []);
   renderDashboard();
 }
@@ -458,14 +461,16 @@ async function startServerCam() {
 
 /* ───────── 녹화 영상 분석 ───────── */
 // 샘플을 실시간 카메라와 같은 속도로 넣는다. 전체 분석 캐시와 별도 세션이다.
-// 정답은 리포트에서만 사용한다. 샘플은 모두 1인 영상이다.
-function recordVisit(check,people,frame){
-  const name=people.find(p=>p.visible!==false)?.looking_at;
-  if(name!==check.current || frame-check.last>check.fps*.12) check.since=frame;
-  check.current=name;
-  check.last=frame;
-  if(name && (frame+1-check.since)/check.fps>=.3 && check.visits.at(-1)!==name)
-    check.visits.push(name);
+// Reference labels are read only in renderReport. Never mix multiple IDs into one path.
+function singleTrack(){
+  if(state.visits?.tracks.size===1) return state.visits.tracks.values().next().value;
+}
+function indexVideo(data){
+  state.journeys.clear();
+  data.frames.forEach((f,i)=>{
+    remember(f.people);
+    state.visits.observe(f.people,i/data.fps,1/data.fps);
+  });
 }
 $('#checkReport').onclick=()=>$('#tabs [data-page="report"]').click();
 function endInspection(){
@@ -508,10 +513,12 @@ function inspectSample(chosen){
     if(d.error) return finish(d.error);
     if(d.start){
       info=d;
-      state.orderCheck={file:chosen.file,fps:info.source_fps,visits:[]};
+      state.referenceFile=chosen.file;
       state.streamTime=0;
       state.streamFile='/samples/'+encodeURIComponent(chosen.file);
       $('#streamProgress').max=info.total;
+      $('#streamBands').replaceChildren();
+      $('#streamKey').hidden=true;
       $('#streamProgress').value=0;
       $('#streamMeter').hidden=false;
       $('#streamTime').textContent='0:00';
@@ -534,7 +541,8 @@ function inspectSample(chosen){
     $('#streamCount').textContent='처리 '+d.processed+' / '+info.total+' · 건너뜀 '+d.dropped;
     $('#performance').hidden=false;
     $('#performance').textContent=d.fps+' FPS · 처리 '+d.process_ms+' ms · 지연 '+d.lag_ms+' ms';
-    recordVisit(state.orderCheck,d.people,d.frame);
+    state.visits.observe(d.people,d.frame/info.source_fps,1/info.source_fps);
+    drawStreamBand(info,d);
     state.liveState=d;
     remember(d.people);
     viewer.updateLive(d.people,d.heatmap);
@@ -599,13 +607,10 @@ async function analyzeVideo() {
     if (!res.ok) throw new Error(data.detail || '영상 분석 실패');
     if(!data.frames?.length) throw new Error('영상에서 읽을 수 있는 프레임이 없어요.');
     state.videoData = data;
-    if(chosen){
-      state.orderCheck={file:chosen.file,fps:data.fps,visits:[]};
-      data.frames.forEach((f,i)=>recordVisit(state.orderCheck,f.people,i));
-    }
-    state.journeys.clear();
-    for(const f of data.frames) remember(f.people);
+    state.referenceFile=chosen?.file;
+    indexVideo(data);
     state._lastVidT=null;
+    if(!$('#page-report').hidden) renderReport();
     state._heat=[];
     for(const f of data.frames) for(const h of f.heat||[]) state._heat.push(h);
     $('#prog i').style.width = '100%';
@@ -643,6 +648,35 @@ async function analyzeVideo() {
   $('#runBtn').disabled = false;
 }
 
+function drawStreamBand(info,d){
+  const track=$('#streamBands');
+  const person=d.people.find(p=>p.visible!==false);
+  const name=person?.looking_at;
+  if(name){
+    if(!info.band || name!==info.name || info.last+1<d.frame){
+      info.band=document.createElement('i');
+      info.begin=d.frame;
+      info.band.style.left=(d.frame/info.total*100)+'%';
+      info.band.style.background=zoneByName(name)?.color||'#676760';
+      track.append(info.band);
+    }
+    info.band.style.width=((d.frame+1-info.begin)/info.total*100)+'%';
+    if(!info.band.firstChild && (d.frame+1-info.begin)/info.total>.06){
+      const label=document.createElement('em');
+      label.textContent=name;
+      info.band.append(label);
+    }
+  }
+  info.last=d.frame;
+  info.name=name;
+  const gap=singleTrack()?.estimates.at(-1);
+  if(gap && gap!==info.gap){
+    track.insertAdjacentHTML('beforeend',estimateBand(gap,info.total/info.source_fps));
+    info.gap=gap;
+    $('#streamKey').hidden=false;
+  }
+}
+
 function drawTimeline(data) {
   const tl = $('#tlPred');
   const frames = data?.frames || [];
@@ -650,7 +684,7 @@ function drawTimeline(data) {
   if (!frames.length) { tl.innerHTML = ''; return; }
   const segs = [];
   frames.forEach((f, i) => {
-    const lead = f.people?.[0]?.looking_at || null;
+    const lead=f.people?.find(p=>p.visible!==false)?.looking_at || null;
     const t1 = frames[i + 1]?.t ?? D;
     const last = segs[segs.length - 1];
     if (last && last.z === lead) last.b = t1;
@@ -660,6 +694,13 @@ function drawTimeline(data) {
     const z = zoneByName(g.z);
     return `<i style="left:${g.a / D * 100}%;width:${(g.b - g.a) / D * 100}%;background:${z?.color || '#4c8dff'}">${(g.b - g.a) / D > .06 ? `<em>${escape(g.z)}</em>` : ''}</i>`;
   }).join('');
+  const gaps=singleTrack()?.estimates||[];
+  tl.insertAdjacentHTML('beforeend',gaps.map(g=>estimateBand(g,D)).join(''));
+  $('#gapKey').hidden=!gaps.length;
+}
+
+function estimateBand(g,duration){
+  return `<i class="estimated" style="--ink:${zoneByName(g.name)?.color||'#73736b'};left:${g.from/duration*100}%;width:${(g.to-g.from)/duration*100}%"></i>`;
 }
 
 const player=$('#vid');
@@ -750,6 +791,7 @@ function videoTick() {
       const jump=state._jump || best.t<state._lastVidT || (state._lastVidT!=null && best.t-state._lastVidT>.6);
       state._jump=false;
       state._lastVidT = best.t;
+      state.frameIndex=lo;
       const sum = state.videoData.summary || {};
       state.liveState = {
         ...state.liveState,
@@ -906,7 +948,7 @@ async function stopAll() {
   if(state.inspection) endInspection();
   $('#streamMeter').hidden=$('#performance').hidden=true;
   state.inspectionResult=null;
-  state.orderCheck=null;
+  state.referenceFile=null;
   $('#checkReport').hidden=true;
   $('#autoDemoBtn').setAttribute('aria-pressed','false');
   $('#autoDemoBtn').textContent='자동 시연';
@@ -916,6 +958,7 @@ async function stopAll() {
   state.videoData=null;
   if(viewer.review) viewer.setReview(false);
   $('#tlRow').hidden=$('#tlCard').hidden=true;
+  $('#gapKey').hidden=true;
   state.streamFile=null;
   state.feedHidden=false;
   showOriginal(false);
@@ -954,7 +997,7 @@ $('#resetBtn').onclick = async () => {
   if (state.src==='video') { $('#vid').currentTime=0; state._lastVidT=null; }
   resetLocalStats();
   if(state.src==='sim') updateSim();
-  if(state.videoData) for(const f of state.videoData.frames) remember(f.people);
+  if(state.videoData) indexVideo(state.videoData);
   toast(state.videoData?'처음부터 재생해요.':'통계를 초기화했습니다');
 };
 
@@ -1106,10 +1149,19 @@ function setupBoardMap(b) {
   svg.setAttribute('viewBox','0 0 '+b.w+' '+b.h);
   svg.innerHTML=products().map(z=>
     `<rect x="${z.x-b.x+(b.w-z.w)/2}" y="${b.y-z.y+(b.h-z.h)/2}" width="${z.w}" height="${z.h}" stroke="${z.color}"/>`
-  ).join('')+'<circle r="3" visibility="hidden"/>';
+  ).join('')+'<circle r="3" visibility="hidden"/><path class="edge" d="M-7 -4 L0 0 L-7 4Z" visibility="hidden"/>';
 }
 
-function updateBoardMap(person){
+function edgeEvidence(person){
+  if(!person || person.looking_at) return null;
+  const tr=state.visits?.tracks.get(person.id);
+  if(!tr) return null;
+  if(!state.videoData) return tr.gap?.to==null ? tr.gap : null;
+  const t=state.frameIndex/state.videoData.fps;
+  return tr.estimates.find(g=>t>=g.from && t<g.to);
+}
+
+function updateBoardMap(person,gap){
   const b=state.scene?.board;
   if(!b) return;
   const point=boardPoint(b,person);
@@ -1119,7 +1171,13 @@ function updateBoardMap(person){
     mark.setAttribute('cx',point.x-b.x+b.w/2);
     mark.setAttribute('cy',b.y-point.y+b.h/2);
   }
+  const edge=$('#boardMap .edge');
+  edge.setAttribute('visibility',gap && point && !point.inside?'visible':'hidden');
+  const right=point?.x>b.x;
+  if(gap && point && !point.inside)
+    edge.setAttribute('transform',`translate(${right?b.w:0},${b.y-point.y+b.h/2}) scale(${right?1:-1},1)`);
   const caption=!person ? '테두리 안쪽이 포스터 판정 영역입니다.' :
+    gap ? '포스터 '+gap.name+(right?' 오른쪽 ':' 왼쪽 ')+person.ang_err.toFixed(1)+'° 이탈 · 집계 제외' :
     !point?.inside ? '게시판 밖' : person.gaze_state==='SACCADE' ? '시선 이동 중' :
     person.looking_at ? '포스터 '+person.looking_at+' 응시' : '포스터 밖';
   $('#boardMap figcaption').textContent=caption;
@@ -1145,14 +1203,17 @@ function renderDashboard() {
   }
   if(state.running && sp) select.value=sp.id;
   viewer.selectedId=sp?.id;
-  updateBoardMap(sp);
+  const gap=edgeEvidence(sp);
+  updateBoardMap(sp,gap);
   const z=zoneByName(sp?.looking_at);
   const focus=$('#focus');
-  const focusKey=[sp?.id,z?.name,state.src,state.file].join('|');
+  const focusKey=[sp?.id,z?.name,gap?.name,sp?.gaze_state,state.src,state.file].join('|');
   if(focus.dataset.key!==focusKey || !focus.querySelector('.readout')){
     focus.dataset.key=focusKey;
+    const label=gap ? (state.videoData ? '포스터 '+gap.name+' 연속 추정' : '경계 이탈') :
+      z ? (state.scene.board ? '포스터 '+z.name : z.name) : sp ? (sp.gaze_state==='SACCADE'?'이동 중':'구역 밖') : '대기 중';
     focus.innerHTML='<div class="readout"><div><div class="who">'+(sp?'관람객 '+String(sp.id).padStart(2,'0')+'의 시선':'현재 시선')+'</div>'+
-      '<strong>'+escape(z ? (state.scene.board ? '포스터 '+z.name : z.name) : sp ? (sp.gaze_state==='SACCADE'?'이동 중':'구역 밖') : '대기 중')+'</strong>'+
+      '<strong class="'+(gap && state.videoData?'boundary':'')+'">'+escape(label)+'</strong>'+
       '<div class="duration"></div><div class="detail"></div></div>'+(z?.img && !state.scene.board?'<img src="'+z.img+'" alt="">':'')+'</div>';
   }
   const duration=focus.querySelector('.duration');
@@ -1184,9 +1245,14 @@ function renderDashboard() {
     row.querySelector('i').style.width=time/Math.max(sum,.1)*100+'%';
     row.querySelector('em').textContent=time.toFixed(1)+'초';
   });
-  const seq=sp?.seq||[];
+  const until=state.videoData ? state.frameIndex/state.videoData.fps : Infinity;
+  const tracked=state.src!=='sim' && sp && state.visits?.tracks.has(sp.id);
+  const seq=tracked ? state.visits.sequence(sp.id,until) : sp?.seq||[];
+  $('#coverage').hidden=!tracked;
+  $('#coverage').textContent=tracked ? new Set(seq).size+' / '+ps.length+'장' : '';
+  $('#pathLabel').textContent=tracked?'응시 확인':'본 순서';
   $('#path').innerHTML=seq.length ? seq.slice(-5).map(chip).join('<span class="arr">→</span>') : '<span class="note">첫 응시를 기다리고 있어요.</span>';
-  if (!$('#page-report').hidden) renderReport();
+  if (!state.videoData && !$('#page-report').hidden) renderReport();
   const al = st.alerts?.[0];
   if (al) {
     $('#alertStrip').hidden = false;
@@ -1199,17 +1265,50 @@ function renderDashboard() {
 }
 
 /* ───────── 통계 리포트 ───────── */
+function renderEvidence(track){
+  const panel=$('#continuity');
+  panel.hidden=!track.estimates.length;
+  if(panel.hidden) return;
+  const dwell=state.journeys.get(track.id)?.dwell||{};
+  panel.innerHTML=track.estimates.map(g=>{
+    const when=g.from.toFixed(2)+'–'+g.to.toFixed(2)+'초';
+    return '<div class="evidence">'+chip(g.name)+'<span>누적 응시 <b>'+(dwell[g.name]||0).toFixed(1)+
+      '초</b></span><span class="gap-label">연속 응시 추정 <b>'+(g.to-g.from).toFixed(1)+
+      '초</b></span><span>'+when+' · 경계 이탈 최대 '+g.maxError.toFixed(1)+'°</span></div>';
+  }).join('')+'<p class="note">바깥쪽 경계를 벗어났다가 같은 포스터에 돌아온 구간입니다. 추정 시간은 응시 시간·순위·검증에서 제외했습니다.</p>';
+  if(state.videoData){
+    const button=document.createElement('button');
+    button.id='reviewGap';
+    button.className='mini';
+    button.textContent='경계 이탈 구간 보기 ↗';
+    button.onclick=()=>{
+      const g=track.estimates[0];
+      $('#tabs [data-page="radar"]').click();
+      player.pause();
+      player.currentTime=(g.from+g.to)/2;
+      state._jump=true;
+    };
+    panel.append(button);
+  }
+}
+
 function renderReport() {
   const st = state.videoData?.summary || state.liveState;
   const demo = state.preview || state.src==='sim';
   $('.report-hero').classList.toggle('measuring',state.running);
   $('.verify-panel').hidden=!state.running && (state.src!=='server_cam' || !state.verifyHistory.length);
   const checked=state.inspectionResult;
-  const reference=state.samples.find(s=>s.file===state.orderCheck?.file)?.truth;
-  $('#orderCheck').hidden=!reference || !(state.videoData || checked);
+  const track=singleTrack();
+  const reference=state.samples.find(s=>s.file===state.referenceFile)?.truth;
+  const seq=track ? state.visits.sequence(track.id) : [];
+  $('#orderCheck').hidden=!track || !!demo;
   if(!$('#orderCheck').hidden){
-    $('#orderExpected').textContent=reference.join(' → ');
-    $('#orderObserved').textContent=state.orderCheck.visits.join(' → ') || '지속된 응시 없음';
+    $('#reportCoverage').textContent=new Set(seq).size+' / '+products().length+'장 응시 확인';
+    $('#orderExpected').parentElement.hidden=!reference;
+    $('#orderExpected').textContent=reference?.join(' → ') || '';
+    $('#orderObserved').textContent=seq.join(' → ') || '아직 0.3초 이상 이어진 응시가 없습니다.';
+    $('#referenceNote').hidden=!reference;
+    renderEvidence(track);
   }
   $('#reportTitle').textContent=checked?'실시간 영상 검사':demo?'가상 관람객 기록':state.videoData?'영상 관람 기록':'관람 기록';
   let context=st.total_visitors ? '측정 종료' : '기록 없음';
@@ -1237,7 +1336,9 @@ function renderReport() {
   $('#reportJourneys').innerHTML=[...state.journeys.values()].slice(-20).reverse().map(p=>{
     const ranked=Object.entries(p.dwell).sort((a,b)=>b[1]-a[1]);
     const best=ranked[0];
-    return '<div class="journey"><b>'+String(p.id).padStart(2,'0')+'</b><div class="path">'+p.seq.map(chip).join('<span>→</span>')+'</div><span>'+
+    const path=demo ? p.seq : state.visits.sequence(p.id);
+    const count=demo ? '' : '<small>'+new Set(path).size+' / '+ps.length+'장</small>';
+    return '<div class="journey"><b>'+String(p.id).padStart(2,'0')+'</b><div class="path">'+count+path.slice(-12).map(chip).join('<span>→</span>')+'</div><span>'+
       (best?escape(best[0])+' · '+best[1].toFixed(1)+'초':'응시 대기')+'</span></div>';
   }).join('') || '<span class="note">아직 기록된 동선이 없어요.</span>';
   const headers=Array.from($('#reportTbl thead tr').cells,cell=>escape(cell.textContent));
@@ -1279,7 +1380,7 @@ $('#csvBtn').onclick = () => {
 
 $('#jsonBtn').onclick = () => {
   const a = document.createElement('a');
-  a.href = URL.createObjectURL(new Blob([JSON.stringify({ scene: state.file, inspection:state.inspectionResult, stable_visits:state.orderCheck?.visits, stats: state.videoData?.summary || state.liveState, journeys:[...state.journeys.values()], verify: state.src==='server_cam'?state.verifyHistory:[] }, null, 2)], { type: 'application/json' }));
+  a.href = URL.createObjectURL(new Blob([JSON.stringify({ scene: state.file, inspection:state.inspectionResult, stable_visits:singleTrack()?.events.map(e=>e.name), visit_evidence:state.visits.export(), stats: state.videoData?.summary || state.liveState, journeys:[...state.journeys.values()], verify: state.src==='server_cam'?state.verifyHistory:[] }, null, 2)], { type: 'application/json' }));
   a.download = `eyeview_report_${Date.now()}.json`;
   a.click();
   setTimeout(()=>URL.revokeObjectURL(a.href),1000);

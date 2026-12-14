@@ -55,6 +55,16 @@ test('never fill lost tracks, large jumps, internal edges, competing targets or 
   }
 });
 
+test('sampled uploads keep adjacent 7.5 Hz frames but not a single distant match',()=>{
+  const log=make();
+  log.observe([face('L')],0,1/7.5);
+  log.observe([face('L')],1,1/7.5);
+  assert.deepEqual(log.sequence(1),[]);
+  log.observe([face('L')],1+1/7.5,1/7.5);
+  log.observe([face('L')],1+2/7.5,1/7.5);
+  assert.deepEqual(log.sequence(1),['L']);
+});
+
 test('live time is based on unique packets, tolerance cannot create coverage',()=>{
   const log=make();
   add(log,0,30,[face('R',{ang_err:.5})]);

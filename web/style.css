@@ -67,7 +67,15 @@ button.accent:hover{background:#383833}
 .compare-row{display:flex;align-items:baseline;gap:12px;padding:11px 0;border-top:1px solid var(--line)}
 .compare-row span{width:110px;color:var(--mut)}
 .compare-row strong{font-size:18px;word-spacing:.3em}
-.stream-meter progress{flex:1;min-width:20px;height:6px;accent-color:var(--txt)}
+.stream-meter{flex-wrap:wrap;row-gap:6px}
+.stream-track{flex:1;min-width:105px}
+.stream-track .tl{height:17px;border:none;border-radius:0;cursor:default}
+.stream-track progress{display:block;width:100%;height:4px;accent-color:var(--txt)}
+#streamKey{flex-basis:100%;font-size:12px;color:var(--mut)}
+#boardMap .edge{fill:var(--acc);stroke:var(--panel);stroke-width:1px}
+#focus .boundary{font-size:clamp(18px,1.7vw,29px)}
+#focus .boundary::before{content:"";display:inline-block;width:15px;height:15px;margin-right:7px;background:repeating-linear-gradient(-45deg,var(--txt) 0 2px,transparent 2px 5px)}
+#reviewGap{margin-top:8px}
 #performance{font:500 13px/1.35 var(--mono);font-variant-numeric:tabular-nums}
 .stage-caption:has(#performance:not([hidden])){padding:12px 16px;margin:-12px -16px;background:#f1f0ebe8}
 #activeCnt{font-variant-numeric:tabular-nums}
@@ -180,7 +188,24 @@ input[type=checkbox],input[type=range]{accent-color:var(--acc);margin:0;min-heig
 .path .arr{color:#a6a69d}
 .live-rail .route{display:flex;align-items:baseline;gap:16px;padding-top:16px}
 .route h3{font-size:13px;color:var(--mut);white-space:nowrap;font-weight:500;margin:0}
-.route .path{gap:6px}
+.route .path{gap:6px;min-width:0}
+#coverage{margin-left:auto;white-space:nowrap;font-size:13px;font-weight:700;font-variant-numeric:tabular-nums}
+.live-rail .route:has(#coverage:not([hidden])){gap:10px}
+#reportCoverage{font-size:clamp(20px,1.7vw,28px);letter-spacing:-.055em}
+.journey small{color:var(--mut);font-variant-numeric:tabular-nums;white-space:nowrap}
+.evidence{display:flex;flex-wrap:wrap;align-items:center;gap:8px 24px;padding:16px 0;border-top:1px solid var(--line);font-size:14px}
+.evidence span:last-child{font-size:13px;margin-left:auto;color:var(--mut)}
+.evidence b{font-size:16px;margin-left:4px}
+.gap-label::before,.estimated{background:repeating-linear-gradient(-45deg,var(--ink,#575852) 0 2px,transparent 2px 5px)}
+.gap-label::before{content:"";display:inline-block;width:19px;height:10px;margin-right:6px}
+#gapKey{font-size:12px;color:var(--mut);padding:2px 0 2px 6px;line-height:1.5}
+#continuity .note,#referenceNote{margin:6px 0}
+@media(max-width:720px){
+  .evidence span:last-child{margin-left:0}
+  #reportCoverage{font-size:18px}
+  .report-pane .sec-h{flex-wrap:wrap;gap:6px}
+  #gapKey{font-size:11px}
+}
 .ranks{flex:1;border:0}
 .bar{display:grid;grid-template-columns:19px 26px minmax(40px,1fr) minmax(42px,1.1fr) minmax(46px,auto);
   align-items:center;gap:10px;padding:8px 0}
@@ -330,6 +355,12 @@ input[type=checkbox],input[type=range]{accent-color:var(--acc);margin:0;min-heig
   .telemetry-strip{padding:12px 0}
   .stage-caption{top:16px;left:21px}
 }
+@media(min-width:961px) and (max-width:1120px){
+  #page-radar .control-rail:has(#videoGroup:not([hidden])) #srcSeg button{padding-inline:0;gap:5px;font-size:13px}
+  #page-radar #videoGroup select{padding-inline:5px;font-size:12px}
+  #page-radar #videoSel{max-width:116px}
+  #page-radar #runBtn{gap:8px;font-size:14px}
+}
 @media(max-width:1120px){
   .control-rail{padding:10px;gap:4px}
   .control-rail button{padding-inline:9px}
@@ -366,7 +397,8 @@ input[type=checkbox],input[type=range]{accent-color:var(--acc);margin:0;min-heig
   #performance{font-size:11px}
   .stage:has(#performance:not([hidden])) #booth3d{top:78px}
   .stage-caption:has(#performance:not([hidden])){margin:0;padding:0;background:none}
-  .stream-meter:has(#checkReport:not([hidden])) progress{display:none}
+  .stream-track{order:-1;flex:0 0 100%}
+  #streamKey{font-size:11px}
   .stream-meter .mini{padding:4px;font-size:11px}
   .compare-row strong{font-size:15px;word-spacing:0}
   #videoGroup{display:grid;grid-template-columns:1.35fr 1fr}
@@ -390,6 +422,7 @@ input[type=checkbox],input[type=range]{accent-color:var(--acc);margin:0;min-heig
   .source-indicator{grid-column:1;grid-row:2;font-size:12px}
   #quickVerifyBtn{grid-column:2}
   #runBtn{grid-column:3;grid-row:auto}
+  .control-rail:has(#videoGroup:not([hidden])) #runBtn{grid-column:1/-1;justify-content:space-between}
   #videoGroup,#prog{grid-column:1/-1}
   #videoGroup select{width:100%;max-width:100%}
   .tl-row{grid-template-columns:36px 1fr auto auto;gap:6px}

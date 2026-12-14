@@ -15,7 +15,7 @@ export function boardPoint(board,person) {
 function outsideEdge(board,zones,previous,p){
   const point=boardPoint(board,p);
   const z=zones.find(q=>q.name===previous);
-  if(!point || !z || !(p.ang_err>=0 && p.ang_err<=MAX_ERROR)
+  if(!point || !z || !Number.isFinite(p.ang_err) || !(p.ang_err>=0 && p.ang_err<=MAX_ERROR)
      || Math.abs(z.d-board.d)>.1 || Math.abs(point.y-z.y)>z.h/2) return false;
   const dx=point.x-z.x;
   const side=Math.sign(dx);
@@ -46,7 +46,9 @@ export class VisitLog {
         this.tracks.set(p.id,tr);
       }
       if(t===tr.last) continue;
-      if(t<tr.last || t-tr.last>.125) interrupt(tr);
+      // Local uploads can be sampled at 7.5 Hz. Allow one such interval, never
+      // bridge a long stall or an explicit disappearance.
+      if(t<tr.last || t-tr.last>Math.max(.125,Math.min(.2,step*1.1))) interrupt(tr);
       tr.last=t;
       if(p.gaze_state!=='FIXATION'){
         interrupt(tr);
