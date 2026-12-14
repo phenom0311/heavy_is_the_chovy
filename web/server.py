@@ -42,6 +42,7 @@ for p in (ROOT / "booth_vision" / "scan", ROOT / "booth_vision" / "common", ROOT
         sys.path.insert(0, str(p))
 
 import web_scene
+from board_scene import load_scene
 
 _A = None
 _GAZE = None
@@ -608,6 +609,16 @@ async def scenes():
     return JSONResponse([{"file": "gallery.json", "title": "아이뷰 갤러리"}, *entries])
 
 
+@app.get("/scenes/board2z.json")
+def board_a():
+    return load_scene(SCENES / "board2z.json")
+
+
+@app.get("/scenes/board4z.json")
+def board_b():
+    return load_scene(SCENES / "board4z.json")
+
+
 @app.get("/samples/index.json")
 async def sample_index():
     index = SAMPLES / "index.json"
@@ -641,12 +652,12 @@ async def list_cameras():
 @app.post("/api/gaze/scene")
 async def gaze_set_scene(p: dict):
     file = p.get("file")
-    tol = float(p.get("tol", 12.0))
+    tol = float(p.get("tol", 0.0))
     if file:
         sp = SCENES / Path(file).name
         if not sp.exists():
             raise HTTPException(404, "장면 파일을 찾을 수 없습니다.")
-        sc = json.loads(sp.read_text(encoding="utf-8"))
+        sc = load_scene(sp)
         G().configure_scene(sc.get("zones", []), sc.get("cams"), tol_deg=tol)
     elif "zones" in p:
         G().configure_scene(p["zones"], p.get("cams"), tol_deg=tol)
@@ -661,17 +672,18 @@ async def gaze_start(p: dict):
         raise HTTPException(400, "각 카메라의 수평 화각을 확인하세요.")
     flips = [(bool(f.get("x", False)), bool(f.get("y", False))) for f in (p.get("flips") or [{}] * len(cam_ids))]
     blur = bool(p.get("privacy_blur", False))
-    tol = float(p.get("tol", 12.0))
+    tol = float(p.get("tol", 0.0))
     if G().running:
         await run_in_threadpool(G().stop_cameras)
     if p.get("scene"):
         sp = SCENES / Path(p["scene"]).name
         if sp.exists():
-            sc = json.loads(sp.read_text(encoding="utf-8"))
+            sc = load_scene(sp)
             G().configure_scene(sc.get("zones", []), sc.get("cams"), tol_deg=tol)
     if p.get("pitch") is not None:
         G().set_tilt(float(np.clip(p["pitch"], -45, 45)))
     G().tracker.stabilize = p.get("stabilize", True)
+    G().side_assist = bool(p.get("side_assist", False))
     try:
         det = await run_in_threadpool(G().detector)
         det.precise = bool(p.get("precise", det.use_cuda))
@@ -766,7 +778,8 @@ async def gaze_analyze_video(
     scene_file: str = Form(""),
     sample_key: str = Form(""),
     full_rate: bool = Form(False),
-    tol: float = Form(12.0),
+    side_assist: bool = Form(False),
+    tol: float = Form(0.0),
     flip_x: bool = Form(False),
     file: UploadFile | None = File(None),
 ):
@@ -778,10 +791,11 @@ async def gaze_analyze_video(
     if scene_file:
         sp = SCENES / Path(scene_file).name
         if sp.exists():
-            sc = json.loads(sp.read_text(encoding="utf-8"))
+            sc = load_scene(sp)
             scene_stamp = (sp.name, sp.stat().st_mtime_ns)
             g.configure_scene(sc.get("zones", []), sc.get("cams"), tol_deg=tol)
     g.flips = [(flip_x, False)]
+    g.side_assist = side_assist
     g.calibs.clear()
 
     if file is not None:
@@ -798,7 +812,7 @@ async def gaze_analyze_video(
             raise HTTPException(404, f"샘플 영상을 찾을 수 없습니다: {sample_key}")
         async with _sample_lock:
             g._detector = await run_in_threadpool(G().detector)
-            key = (vp.name, vp.stat().st_mtime_ns, scene_stamp, tol, flip_x, full_rate, g._detector.precise)
+            key = (vp.name, vp.stat().st_mtime_ns, scene_stamp, tol, flip_x, full_rate, side_assist, g._detector.precise)
             if key not in _sample_results:
                 result = await run_in_threadpool(g.analyze_video_file, vp, 30.0 if full_rate else 8.0)
                 if len(_sample_results) >= 2:
@@ -809,6 +823,91 @@ async def gaze_analyze_video(
         raise HTTPException(400, "분석할 영상 파일이나 샘플을 선택하세요.")
 
 
+def _sample_frame_index(elapsed, fps, next_frame, total):
+    """카메라처럼 밀린 프레임은 건너뛰고 최신 프레임을 처리한다."""
+    return min(total - 1, max(next_frame, int(elapsed * fps)))
+
+
+@app.websocket("/ws/gaze/sample/{sample_key}")
+async def stream_sample(ws: WebSocket, sample_key: str, tol: float = 0, flip_x: bool = False,
+                        side_assist: bool = False):
+    """원본 속도 입력으로 실시간 경로를 측정한다. 결과 캐시와 정답 순서는 참조하지 않는다."""
+    await ws.accept()
+    index = SAMPLES / "index.json"
+    items = json.loads(index.read_text(encoding="utf-8")) if index.is_file() else []
+    item = next((i for i in items if i["file"] == sample_key), None)
+    if not item or not 0 <= tol <= 25:
+        await ws.close(code=1008)
+        return
+    if G().running or _sample_lock.locked():
+        await ws.send_json({"error": "카메라나 다른 분석이 실행 중입니다."})
+        await ws.close()
+        return
+
+    from engine import GazeService
+    async with _sample_lock:
+        cap = cv2.VideoCapture(str(SAMPLES / Path(sample_key).name))
+        try:
+            fps = cap.get(cv2.CAP_PROP_FPS)
+            total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+            if not cap.isOpened() or not (0 < fps <= 240) or not total:
+                raise ValueError("영상 정보를 읽을 수 없습니다.")
+            scene = load_scene(SCENES / Path(item["scene"]).name)
+            service = GazeService()
+            service.configure_scene(scene["zones"], scene.get("cams"), tol_deg=tol)
+            service.flips = [(flip_x, False)]
+            service.privacy_blur = True
+            service.side_assist = side_assist
+            service._detector = await run_in_threadpool(G().detector)
+            # 첫 추론의 커널 초기화 시간은 분리한다. 트래커에 첫 프레임을 미리 넣지 않는다.
+            ok, first = cap.read()
+            if not ok:
+                raise ValueError("첫 프레임을 읽을 수 없습니다.")
+            await run_in_threadpool(service.detector().detect, first)
+            await ws.send_json({"start": True, "total": total, "source_fps": fps})
+            start = time.perf_counter()
+            previous = -1
+            processed = detected = 0
+            timings = []
+            while previous + 1 < total:
+                if G().running:
+                    raise ValueError("실시간 카메라가 시작되어 영상 검사를 종료합니다.")
+                due = (previous + 1) / fps
+                await asyncio.sleep(max(0, start + due - time.perf_counter()))
+                idx = _sample_frame_index(time.perf_counter() - start, fps, previous + 1, total)
+                if idx == 0:
+                    frame = first
+                else:
+                    for _ in range(idx - previous - 1):
+                        cap.grab()
+                    ok, frame = cap.read()
+                    if not ok:
+                        raise ValueError("영상을 끝까지 읽지 못했습니다.")
+                # 실제 카메라와 동일한 검출·추적·통계·블러 미리보기 생성. 얼굴 이미지는 전송하지 않는다.
+                dt = min((idx - previous) / fps, .1)
+                state = await run_in_threadpool(service.process_frames, [frame], idx / fps, dt, True)
+                processed += 1
+                detected += int(state["active_count"] > 0)
+                previous = idx
+                elapsed = time.perf_counter() - start
+                timings.append(state["process_ms"])
+                state.update(frame=idx, processed=processed, detected=detected, dropped=idx+1-processed,
+                             fps=round(processed / max(elapsed, (idx+1)/fps), 1),
+                             lag_ms=round(1000 * (elapsed - idx / fps), 1))
+                await ws.send_json(state)
+            await ws.send_json({"done": True, "processed": processed, "dropped": total-processed,
+                                "detected": detected, "fps": state["fps"],
+                                "p95_ms": round(float(np.percentile(timings, 95)), 1)})
+        except (WebSocketDisconnect, OSError):
+            return
+        except Exception as exc:
+            print("sample stream:", type(exc).__name__, str(exc)[:150])
+            await ws.send_json({"error": str(exc) if isinstance(exc, ValueError) else "실시간 영상 분석 실패"})
+        finally:
+            cap.release()
+    await ws.close()
+
+
 @app.websocket("/ws/gaze")
 async def ws_gaze(ws: WebSocket):
     await ws.accept()
@@ -817,7 +916,7 @@ async def ws_gaze(ws: WebSocket):
     try:
         while True:
             try:
-                msg = await asyncio.wait_for(ws.receive_text(), timeout=0.025)
+                msg = await asyncio.wait_for(ws.receive_text(), timeout=0.006 if g.running else 0.025)
                 data = json.loads(msg)
                 if data.get("type") == "frame" and data.get("image"):
                     b64 = data["image"].split(",")[-1]

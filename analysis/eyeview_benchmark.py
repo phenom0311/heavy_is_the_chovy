@@ -10,6 +10,8 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "booth_vision" / "gaze"))
+sys.path.insert(0, str(ROOT / "web"))
+from board_scene import load_scene
 from engine import GazeService, angular_rms, open_cam_capture
 from gaze_calib import angle_between
 from geometry import angles_of
@@ -122,6 +124,7 @@ def main():
     parser.add_argument("--seconds", type=float, default=6)
     parser.add_argument("--sample", default="board4z_13243.mp4")
     parser.add_argument("--legacy", action="store_true")
+    parser.add_argument("--side-assist", action="store_true", help="Enable experimental profile pose assistance")
     parser.add_argument("--lens", action="store_true", help="Participant looks at CAM0 throughout capture")
     parser.add_argument("--calibrate", action="store_true", help="Compare lens accuracy before/after calibration")
     args = parser.parse_args()
@@ -129,14 +132,15 @@ def main():
     if (args.lens and not live) or (args.calibrate and not args.lens):
         parser.error("Use --camera N --lens [--calibrate]")
     service = GazeService()
+    service.side_assist = args.side_assist
     if live:
         service.configure_scene([dict(name="LENS", x=0, y=0, d=0, w=20, h=20)])
     else:
         samples = ROOT / "web" / "samples"
         sample = next(s for s in json.loads((samples / "index.json").read_text(encoding="utf8"))
                       if s["file"] == args.sample)
-        sc = json.loads((ROOT / "web" / "scenes" / sample["scene"]).read_text(encoding="utf8"))
-        service.configure_scene(sc["zones"], sc.get("cams"))
+        sc = load_scene(ROOT / "web" / "scenes" / sample["scene"])
+        service.configure_scene(sc["zones"], sc.get("cams"), tol_deg=0)
     detector = service.detector()
     if args.legacy:
         detector.precise = False
