@@ -79,7 +79,7 @@ def amg():
     global _amg
     if _amg is None:
         from sam2.automatic_mask_generator import SAM2AutomaticMaskGenerator
-        _amg = SAM2AutomaticMaskGenerator(sam().model, points_per_side=AMG_POINTS, pred_iou_thresh=0.8,
+        _amg = SAM2AutomaticMaskGenerator(sam().model, points_per_side=AMG_POINTS, points_per_batch=32, pred_iou_thresh=0.8,
                                           stability_score_thresh=0.9, min_mask_region_area=800)
     return _amg
 
@@ -89,7 +89,7 @@ def amg_obj():
     global _amg_obj
     if _amg_obj is None:
         from sam2.automatic_mask_generator import SAM2AutomaticMaskGenerator
-        _amg_obj = SAM2AutomaticMaskGenerator(sam().model, points_per_side=AMG_OBJ_POINTS, points_per_batch=128,
+        _amg_obj = SAM2AutomaticMaskGenerator(sam().model, points_per_side=AMG_OBJ_POINTS, points_per_batch=32,
                                               pred_iou_thresh=0.75, stability_score_thresh=0.88, min_mask_region_area=60)
     return _amg_obj
 
@@ -316,7 +316,7 @@ def rebuild_frame(st):
         st["objects"] = new[:len(old)]
     for o in st["objects"]:
         if not str(o.get("kind", "")).startswith("구역"):
-            poster = str(o.get("kind", "")).startswith("포스터")
+            poster = o.get("planar", str(o.get("kind", "")).startswith("포스터"))
             o.update(summarize(st, o["mask"], poster=poster) or {})
         o.update(o.get("edits", {}))                          # 표에서 손으로 고친 값은 유지
 
@@ -801,9 +801,10 @@ def render_overlay(st, preview=False):
     import cv2
     if st["objects"]:                                         # cv2.putText는 한글을 못 그림
         pil = Image.fromarray(img); draw = ImageDraw.Draw(pil); font = label_font()
-        for o in st["objects"]:
+        for idx, o in enumerate(st["objects"], 1):
             ys, xs = np.nonzero(o["mask"])
-            draw.text((int(xs.mean()), int(ys.mean())), o["name"], font=font, fill=(255, 255, 255), anchor="mm",
+            caption = f"{idx:02d}" if o.get("category") else o["name"]
+            draw.text((int(xs.mean()), int(ys.mean())), caption, font=font, fill=(255, 255, 255), anchor="mm",
                       stroke_width=2, stroke_fill=(0, 0, 0))
         img = np.array(pil)
     if st["poly"]:
