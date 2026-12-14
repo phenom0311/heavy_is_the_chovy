@@ -48,7 +48,7 @@
           </div>
           <div class="pop-row" id="fovGroup"></div>
           <div class="pop-row">
-            <label for="tolSlider">포스터 허용각</label>
+            <label for="tolSlider">영역 허용각</label>
             <input type="range" id="tolSlider" min="0" max="25" value="0" step="1">
             <span class="mono" id="tolVal">0°</span>
           </div>
@@ -63,7 +63,7 @@
           <label class="chk"><input type="checkbox" id="sideAssist" checked> 측면 머리 방향 보조 (실험)</label>
           <label class="chk"><input type="checkbox" id="anonymous" checked> 단일 시선 표식</label>
           <label class="chk"><input type="checkbox" id="toneChk" checked> 보정·검증 안내음</label>
-          <p class="note">0°에서는 시선이 포스터 안에 닿을 때만 집계합니다. 측면 보조는 고개와 눈이 같은 쪽을 향할 때 머리 방향을 최대 90% 반영합니다. 추론 옵션은 다음 시작부터 적용됩니다.</p>
+          <p class="note">0°에서는 시선이 영역 안에 닿을 때만 집계합니다. 측면 보조는 고개와 눈이 같은 쪽을 향할 때 머리 방향을 최대 90% 반영합니다. 추론 옵션은 다음 시작부터 적용됩니다.</p>
           <div class="pop-row view-tools">
             <label class="chk"><input type="checkbox" id="cloudChk" checked> 스캔 공간</label>
             <label class="chk"><input type="checkbox" id="heatChk" checked> 히트맵</label>
@@ -78,9 +78,9 @@
 <main class="page scan-layout" id="page-scan" hidden>
   <section class="scan-main pane">
     <ol class="steps" id="steps">
-      <li class="on">사진 올리기</li>
+      <li class="on">공간 촬영</li>
       <li>카메라 위치</li>
-      <li>포스터 지정</li>
+      <li>관심 영역 지정</li>
       <li>저장 및 시작</li>
     </ol>
 
@@ -104,9 +104,10 @@
             </g>
             <path stroke="#fa4923" stroke-width="3" d="M23 61V23h42M315 23h42v38M23 147v38h42M315 185h42v-38"/>
           </svg>
-          <b>사진으로 공간 만들기</b>
-          <span>포스터와 카메라가 함께 보이는 사진을 올리세요.<br>여러 각도에서 찍은 사진 3~5장이나 영상도 사용할 수 있습니다.</span>
+          <b>어디에 시선이 머물까요?</b>
+          <span>관찰할 공간과 웹캠 위치가 함께 보이도록 촬영하세요.<br>평평한 면은 정면 사진 한 장, 앞뒤로 놓인 물체는 짧은 이동 영상이 좋아요.</span>
           <em>사진 또는 영상 선택 &nbsp; ↗</em>
+          <small>영상은 가로로 들고 대상을 화면에 유지하며 왼쪽에서 오른쪽으로 천천히 이동하세요. 사진 3~5장을 올릴 때는 정면 사진이 먼저입니다.</small>
         </div>
       </div>
     </div>
@@ -123,37 +124,51 @@
         <button data-v="3d">3D 미리보기</button>
       </div>
       <div class="cloud-cap" id="cloudCap"></div>
-      <button class="mini reupload-btn" id="reuploadBtn">다른 사진 올리기</button>
+      <p role="status" class="status" id="scanStatus"></p>
+      <button class="mini reupload-btn" id="reuploadBtn">다른 파일 선택</button>
     </div>
   </section>
 
   <aside class="rail scan-side">
     <div class="rail-sec">
       <div class="sec-h">
-        <h3>위치 지정</h3>
-        <button id="autoPosterBtn" class="accent mini">포스터 자동 찾기</button>
+        <h3>관심 영역 찾기</h3>
+        <button id="autoPosterBtn" class="primary mini" disabled>자동 분류</button>
       </div>
+      <select id="areaMode" aria-label="관심 영역 탐지 방식">
+        <option value="mixed">일반 공간 · 작은 물품 묶기</option>
+        <option value="fine">세밀하게 · 작은 대상까지 개별 탐지</option>
+        <option value="poster">게시판 · 포스터 전용</option>
+      </select>
       <div class="seg-grid" id="pickSeg">
         <button data-k="camera" class="on">카메라 위치</button>
-        <button data-k="sam_poster">포스터 추가</button>
+        <button data-k="sam_poster">대상 클릭</button>
+        <button data-k="box">박스 그리기</button>
       </div>
+      <label class="snap-control"><input id="snapChk" type="checkbox" checked> 자석으로 윤곽 맞추기 <small>Alt로 잠시 끄기</small></label>
+      <p class="note capture-advice" id="captureAdvice"></p>
       <p class="note guide-box" id="pickNote">먼저 사진에서 웹캠(정면 카메라) 위치를 한 번 클릭하세요.</p>
     </div>
 
     <div class="rail-sec">
       <div class="sec-h">
-        <h3>포스터 목록</h3>
-        <button id="undoBtn" class="mini">되돌리기</button>
+        <h3>영역 이름과 분류</h3>
+        <button id="undoBtn" class="mini">마지막 영역 삭제</button>
       </div>
-      <div id="zoneList"><p class="note">포스터를 클릭하거나 ‘포스터 자동 찾기’를 누르세요.</p></div>
+      <datalist id="categoryList"></datalist>
+      <div id="batchEdit" hidden>
+        <input id="batchKind" maxlength="30" list="categoryList" placeholder="새 분류 이름" aria-label="선택한 영역의 분류">
+        <button class="mini primary" id="applyKind">분류 적용</button>
+        <button class="mini" id="cancelKind">취소</button>
+      </div>
+      <div id="zoneList"><p class="note">자동 분류를 시작하거나 사진에서 대상을 클릭하세요.</p></div>
       <div id="extraCamList" class="extra-cams"></div>
     </div>
 
     <details class="rail-sec adv-box">
-      <summary>세부 조정 (박스 드래그 · 추가 카메라 · 크기 보정)</summary>
-      <button id="deepScan" class="mini">SAM으로 다시 찾기</button>
+      <summary>세부 조정 · 추가 카메라와 크기 보정</summary>
+      <button id="deepScan" class="mini">포스터만 정밀 탐지</button>
       <div class="seg-grid" id="pickSegAdv" style="margin-top:8px">
-        <button data-k="box" class="mini">박스 직접 드래그</button>
         <button data-k="extra_cam" class="mini">추가 카메라(CAM1+)</button>
         <button data-k="stand" class="mini">서는 자리 표시</button>
         <button data-k="poster" class="mini">균등 중심 분할</button>
@@ -167,9 +182,8 @@
 
     <div class="rail-sec">
       <div class="sec-h"><h3>공간 저장</h3></div>
-      <input id="titleIn" placeholder="부스 이름 (예: 컴에듀니온 부스)">
+      <input id="titleIn" placeholder="공간 이름">
       <button class="primary wide" id="saveBtn">저장하고 시선 지도 열기</button>
-      <p class="status" id="scanStatus"></p>
     </div>
   </aside>
 </main>
@@ -194,7 +208,7 @@
 
       <button class="primary" id="runBtn">카메라 시작</button>
       <button class="accent" id="lensBtn" title="정면 카메라 렌즈를 2초간 응시해 시선 중심을 맞춥니다">렌즈 보정</button>
-      <button class="mini" id="quickVerifyBtn" title="선택한 포스터를 3초간 보며 실제 적중률을 측정합니다">3초 검증</button>
+      <button class="mini" id="quickVerifyBtn" title="선택한 영역을 3초간 보며 실제 적중률을 측정합니다">3초 검증</button>
 
       <span class="progress" id="prog" hidden><i></i><b></b></span>
 
@@ -298,12 +312,14 @@
       <figcaption>선택한 관람객의 시선 교점</figcaption>
     </figure>
     <section class="rail-sec route">
-      <h3 id="pathLabel" title="포스터 안에 시선이 0.3초 이상 머물러야 응시로 확인합니다.">본 순서</h3>
+      <h3 id="pathLabel" title="관심 영역 안에 시선이 0.3초 이상 머물러야 응시로 확인합니다.">본 순서</h3>
       <div class="path" id="path"></div>
       <span id="coverage" hidden></span>
     </section>
     <section class="rail-sec ranks">
-      <div class="sec-h"><h3>포스터 순위</h3><span class="sub">누적 응시 시간</span></div>
+      <div class="sec-h"><h3>시선 순위</h3><div class="rank-mode" aria-label="순위 기준" role="group">
+        <button id="byArea" aria-pressed="true">영역별</button><button id="byKind" aria-pressed="false">분류별</button>
+      </div></div>
       <div id="bars"></div>
     </section>
     <section class="telemetry-strip">
@@ -322,11 +338,11 @@
       <div class="sec-h">
         <div>
           <h2>시선 정확도 검증</h2>
-          <p class="note">관람객을 선택하고 포스터 중앙을 3초간 바라보세요. 포스터 안에 닿은 시선만 집계합니다.</p>
+          <p class="note">관람객을 선택하고 관심 영역 중앙을 3초간 바라보세요. 영역 안에 닿은 시선만 집계합니다.</p>
         </div>
         <div class="ctrl-grp">
           <select id="verifyPerson" aria-label="검증할 관람객"></select>
-          <select id="verifyZoneSel" aria-label="검증할 포스터"></select>
+          <select id="verifyZoneSel" aria-label="검증할 영역"></select>
           <button class="accent" id="calZoneBtn">이곳으로 보정</button>
           <button class="primary" id="verifyBtn">3초 측정</button>
           <button class="mini" id="calResetBtn">보정 초기화</button>
@@ -343,14 +359,28 @@
         <p class="note" id="reportContext"></p>
       </div>
       <div class="ctrl-grp" id="reportExports">
-        <button class="primary" id="csvBtn">포스터 통계 CSV</button>
+        <button class="primary" id="csvBtn">영역 통계 CSV</button>
         <button id="jsonBtn">개인별 기록 JSON</button>
       </div>
     </div>
 
     <div class="report-kpis" id="reportKpis"></div>
+    <section class="report-pane" id="categoryReport">
+      <div class="sec-h"><h3>분류별 관심도</h3><span class="sub">영역에 닿은 총 응시 시간 기준</span></div>
+      <div id="kindSummary"></div>
+      <div id="kindBars"></div>
+      <p class="note" id="kindNote"></p>
+      <details id="editKinds">
+        <summary>이 공간의 분류 수정</summary>
+        <p class="note">기존 기록도 다시 집계합니다. 변경한 분류는 현재 브라우저에 저장됩니다.</p>
+        <datalist id="reportKinds"></datalist>
+        <div id="kindForm"></div>
+        <button class="mini primary" id="saveKinds">다시 집계</button>
+        <button class="mini" id="resetKinds">원본 분류 불러오기</button>
+      </details>
+    </section>
     <section class="report-pane" id="orderCheck" hidden>
-      <div class="sec-h"><h3 id="reportCoverage"></h3><span class="sub">포스터 안에서 0.3초 이상</span></div>
+      <div class="sec-h"><h3 id="reportCoverage"></h3><span class="sub">영역 안에서 0.3초 이상</span></div>
       <div class="compare-row"><span>확인된 순서</span><strong id="orderObserved"></strong></div>
       <div class="compare-row"><span>샘플 기록 순서</span><strong id="orderExpected"></strong></div>
       <div id="continuity" hidden></div>
@@ -363,16 +393,16 @@
     </section>
     <div class="report-grid">
       <div class="report-pane">
-        <h3>포스터별 기록</h3>
+        <h3>영역별 기록</h3>
         <table class="tbl" id="reportTbl">
           <thead>
-            <tr><th>포스터</th><th>누적 응시</th><th>점유율</th><th>관심 방문자</th><th>고정 횟수</th><th>평균 응시</th></tr>
+            <tr><th>관심 영역</th><th>누적 응시</th><th>점유율</th><th>관심 방문자</th><th>고정 횟수</th><th>평균 응시</th></tr>
           </thead>
           <tbody></tbody>
         </table>
       </div>
       <div class="report-pane">
-        <h3>포스터 간 이동 횟수</h3>
+        <h3>영역 간 이동 횟수</h3>
         <div id="reportFlows" class="flow-list"></div>
         <section id="longVisits" hidden>
           <h3 style="margin-top:18px">6초 이상 머문 곳</h3>

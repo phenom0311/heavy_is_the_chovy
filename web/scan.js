@@ -1,11 +1,12 @@
-// 부스 만들기 (공간 스캔): 원클릭 프리셋 OR 사진/영상 3D 복원 → 카메라 위치 → 포스터 자동 탐지/클릭 → 저장
+// 사진·영상 복원 → 카메라 기준점 → 관심 영역 편집 → 공간 저장
+import { targetAt } from './magnet.js';
 import { BoothViewer3D } from './viewer3d.js';
 
 const $ = s => document.querySelector(s);
 $('.scan-side').hidden=true;
 let pick = 'camera', data = null, busy = false, dragBox = null;
-let scan3d;
-const zoneNames = new Map();
+let scan3d, editing = null;
+const zoneNames = new Map(), zoneKinds = new Map();
 const steps = [...document.querySelectorAll('#steps li')];
 const stepTo = k => steps.forEach((li, i) => { li.classList.toggle('done', i < k); li.classList.toggle('on', i === k); });
 const status = s => {
@@ -69,16 +70,123 @@ function hint() {
   if (is3) { $('#scanHint').textContent = '3D 미리보기 (드래그 회전 · 휠 확대)'; return; }
   const map = {
     camera: '1단계: 사진에서 웹캠(정면 카메라) 위치를 클릭하세요',
-    sam_poster: '2단계: 포스터 위를 클릭하면 AI가 영역을 자동 추출합니다',
-    box: '마우스로 포스터 영역을 드래그해 사각형을 그리세요',
+    sam_poster: '대상을 클릭해 추가 · 표시된 영역을 클릭해 분류 수정',
+    box: '대상을 둘러싸도록 드래그하세요',
     extra_cam: '추가 카메라(CAM1+) 위치를 클릭하세요',
     stand: '관람객이 서는 바닥 위치를 클릭하세요',
     poster: '포스터 가운데를 왼쪽부터 클릭하세요',
   };
-  $('#scanHint').textContent = map[pick] || '포스터 구역을 지정하세요';
+  $('#scanHint').textContent = editing!==null ? (editing+1)+'번 범위를 다시 그리세요 · Esc로 취소' : map[pick] || '관심 영역을 지정하세요';
+}
+
+const selected = new Set();
+const keyOf = z => JSON.stringify(z.box || z.name);
+const rows = () => [...document.querySelectorAll('#zoneList .zrow')];
+const kindInput = i => $('#zoneList .zone-kind[data-i="'+i+'"]');
+function choices(first=[]) {
+  const own = data.zones.map(z=>zoneKinds.get(keyOf(z))).filter(Boolean);
+  const options = new Set([...first, ...own, ...data.categories]);
+  $('#categoryList').replaceChildren(...[...options].map(name=>new Option(name,name)));
+}
+
+function updateSelection(source) {
+  $('#batchEdit').hidden = !selected.size;
+  $('#applyKind').textContent = selected.size+'개 적용';
+  if (!selected.size) $('#batchKind').value='';
+  else if (source!=null) $('#batchKind').value=kindInput(source).value;
+  rows().forEach((row,i)=>{
+    row.querySelector('.zone-check').checked=selected.has(i);
+    row.classList.toggle('chosen',selected.has(i));
+  });
+  paint();
+}
+$('#cancelKind').onclick = () => { selected.clear(); updateSelection(); };
+$('#batchKind').onfocus = () => choices();
+$('#applyKind').onclick = () => {
+  const kind=$('#batchKind').value.trim();
+  if (!kind) { $('#batchKind').focus(); return; }
+  for(const i of selected) {
+    kindInput(i).value=kind;
+    zoneKinds.set(keyOf(data.zones[i]),kind);
+  }
+  status(selected.size+'개 영역을 ‘'+kind+'’로 분류했습니다.');
+  selected.clear();
+  updateSelection();
+};
+$('#batchKind').onkeydown=e=>{ if(e.key==='Enter' && !e.isComposing) $('#applyKind').click(); };
+
+function editZones(zs) {
+  selected.clear();
+  $('#zoneList').innerHTML = !zs.length
+    ? '<p class="note">자동 분류를 시작하거나 사진에서 대상을 클릭하세요.</p>'
+    : zs.map(z => `
+      <div class="zrow">
+        <label class="zone-index" style="--mark:${z.color}"><input type="checkbox" class="zone-check" aria-label="영역 ${z.i+1} 선택">${String(z.i+1).padStart(2,'0')}</label>
+        <input class="zone-name" data-i="${z.i}" placeholder="영역 이름" aria-label="영역 ${z.i+1} 이름">
+        <input list="categoryList" class="zone-kind" data-i="${z.i}" maxlength="30" placeholder="분류 입력" aria-label="영역 ${z.i+1} 분류">
+        <button class="mini del-zone" data-i="${z.i}" aria-label="영역 ${z.i+1} 삭제">×</button>
+        <div class="zone-actions">
+          <small>${Math.round(z.w)}×${Math.round(z.h)} cm${z.members>1?' · '+z.members+'개 묶음':''}</small>
+          <button class="redraw">범위 수정</button>
+          ${z.similar?.length ? '<button class="similar">비슷한 '+z.similar.length+'개 선택</button>':''}
+        </div>
+      </div>`).join('');
+  rows().forEach((row,i)=>{
+    const z=zs[i], key=keyOf(z), name=row.querySelector('.zone-name'), kind=kindInput(i);
+    name.value=zoneNames.get(key) ?? z.name;
+    name.oninput=()=>{
+      zoneNames.set(key,name.value);
+      $('#scaleZoneSel').options[i].text=(name.value || z.name)+' ('+Math.round(z.w)+'cm)';
+    };
+    kind.value=zoneKinds.get(key) ?? z.category;
+    if(z.options?.length) {
+      const options=document.createElement('div');
+      options.className='kind-options';
+      options.textContent='추천';
+      z.options.forEach(label=>{
+        const b=document.createElement('button');
+        b.textContent=label;
+        b.onclick=()=>{ kind.value=label; kind.oninput(); };
+        options.append(b);
+      });
+      row.append(options);
+    }
+    kind.onfocus=()=>{ choices(z.options); kind.select(); };
+    kind.oninput=()=>zoneKinds.set(key,kind.value.trim());
+    kind.title=z.options?.length ? '추천 순서  '+z.options.join(' · ') : '직접 분류를 입력하세요';
+    row.onpointerenter=()=>paint(z);
+    row.onpointerleave=()=>paint();
+    row.onfocusin=e=>{
+      row.classList.toggle('suggest',e.target===kind || !!e.target.closest('.kind-options'));
+      paint(z);
+    };
+    row.onfocusout=e=>{ if(!row.contains(e.relatedTarget)) row.classList.remove('suggest'); paint(); };
+    row.querySelector('.redraw').onclick=()=>{
+      if(busy) return;
+      setPick('box');
+      editing=i;
+      setView('photo');
+      paint(z);
+      $('#scanView').scrollIntoView({block:'nearest'});
+    };
+    row.querySelector('.zone-check').onchange=e=>{
+      if(e.target.checked) selected.add(i); else selected.delete(i);
+      updateSelection(selected.size===1 ? [...selected][0] : null);
+    };
+    if(z.similar?.length) row.querySelector('.similar').onclick=()=>{
+      selected.clear();
+      for(const n of [i,...z.similar]) selected.add(n);
+      updateSelection(i);
+      $('#batchKind').focus({preventScroll:true});
+      $('#batchKind').select();
+      status('기준 영역을 포함했습니다. 체크를 바꾼 뒤 분류를 적용하세요.');
+    };
+  });
+  updateSelection();
 }
 
 function show(d) {
+  editing=null;
   data = { ...data, ...d };
   d = data;
   $('#drop').hidden = true;
@@ -86,23 +194,10 @@ function show(d) {
   $('#scanView').hidden = false;
   $('#scanImg').src = d.image;
   const zs = d.zones || [];
-
-  $('#zoneList').innerHTML = !zs.length
-    ? '<p class="note">‘포스터 자동 찾기’를 누르거나 사진에서 포스터를 클릭하세요.</p>'
-    : zs.map(z => `
-      <div class="zrow">
-        <span class="chip" style="background:${z.color}">${z.i + 1}</span>
-        <input data-i="${z.i}" placeholder="포스터 이름" aria-label="포스터 ${z.i+1} 이름">
-        <small>${Math.round(z.w)}×${Math.round(z.h)}cm</small>
-        <button class="mini del-zone" data-i="${z.i}" title="삭제">×</button>
-      </div>`).join('');
-
-  document.querySelectorAll('#zoneList input').forEach(el=>{
-    const z=zs[+el.dataset.i];
-    const key=JSON.stringify(z.box);
-    el.value=zoneNames.get(key) || z.name;
-    el.oninput=()=>zoneNames.set(key,el.value);
-  });
+  editZones(zs);
+  const info=d.capture;
+  $('#captureAdvice').textContent=info ? (info.sampled>1 ? info.used+' / '+info.sampled+'장 사용 · 기준 '+info.reference+'번 · ' : '')+info.advice : '';
+  $('#undoBtn').disabled=!zs.length;
   $('#saveBtn').disabled=!zs.length;
   $('#autoPosterBtn').disabled=!d.camera;
   document.querySelectorAll('.del-zone').forEach(b => {
@@ -139,12 +234,19 @@ function show(d) {
   $('#pickNote').textContent = !d.camera
     ? '1단계: 먼저 사진 속 웹캠(카메라) 위치를 클릭하세요.'
     : !zs.length
-      ? '2단계: ‘포스터 자동 찾기’를 누르거나, 각 포스터를 한 번씩 클릭하세요.'
-      : `포스터 ${zs.length}개 지정됨 · 이름을 확인하고 아래 ‘저장’을 누르세요.`;
+      ? '자동 분류를 누르거나, 사진에서 대상을 클릭하세요.'
+      : `영역 ${zs.length}개 · 분류를 직접 입력하거나 여러 개를 체크해 한 번에 바꾸세요.`;
   hint();
 }
 
+document.addEventListener('keydown',e=>{
+  if(e.key==='Escape' && editing!==null && !busy) setPick('sam_poster');
+});
+
 function setPick(k) {
+  editing=null;
+  dragBox=null;
+  paint();
   pick = k;
   document.querySelectorAll('#pickSeg button, #pickSegAdv button').forEach(b => b.classList.toggle('on', b.dataset.k === k));
   hint();
@@ -179,6 +281,7 @@ async function upload(files) {
     const d = await api('photo', fd, true);
     data = null;
     zoneNames.clear();
+    zoneKinds.clear();
     setPick('camera');
     show(d);
     setView('photo');
@@ -201,6 +304,8 @@ async function upload(files) {
 $('#photoIn').onchange = e => upload(e.target.files);
 $('#reuploadBtn').onclick = () => {
   if (busy) return;
+  selected.clear();
+  editing=null;
   data = null;
   $('#scanView').hidden = true;
   $('#drop').hidden = false;
@@ -218,89 +323,141 @@ function imgCoords(e) {
   ];
 }
 
-function drawBoxPreview() {
-  const cv = $('#boxCanvas'), img = $('#scanImg');
-  const r = img.getBoundingClientRect();
-  cv.style.width = r.width+'px';
-  cv.style.height = r.height+'px';
-  cv.width = r.width;
-  cv.height = r.height;
-  const ctx = cv.getContext('2d');
-  ctx.clearRect(0, 0, cv.width, cv.height);
-  if (!dragBox) return;
-  const x0 = dragBox.x0 / data.w * cv.width, y0 = dragBox.y0 / data.h * cv.height;
-  const x1 = dragBox.x1 / data.w * cv.width, y1 = dragBox.y1 / data.h * cv.height;
-  ctx.strokeStyle = '#f59e0b';
-  ctx.lineWidth = 2.5;
-  ctx.fillStyle = 'rgba(245,158,11,0.2)';
-  ctx.fillRect(Math.min(x0, x1), Math.min(y0, y1), Math.abs(x1 - x0), Math.abs(y1 - y0));
-  ctx.strokeRect(Math.min(x0, x1), Math.min(y0, y1), Math.abs(x1 - x0), Math.abs(y1 - y0));
+function paint(zone, path) {
+  if(!data || $('#photoWrap').hidden) return;
+  const cv=$('#boxCanvas'), r=$('#scanImg').getBoundingClientRect();
+  if(!r.width || !r.height) return;
+  cv.style.width=r.width+'px';
+  cv.style.height=r.height+'px';
+  const scale=window.devicePixelRatio || 1;
+  const w=Math.round(r.width*scale), h=Math.round(r.height*scale);
+  if(cv.width!==w || cv.height!==h){ cv.width=w; cv.height=h; }
+  const ctx=cv.getContext('2d');
+  ctx.setTransform(w/data.w,0,0,h/data.h,0,0);
+  ctx.clearRect(0,0,data.w,data.h);
+  const unit=data.w/r.width;
+  function outline(p) {
+    if(!p?.length) return;
+    ctx.beginPath();
+    ctx.moveTo(...p[0]);
+    for(let i=1;i<p.length;i++) ctx.lineTo(...p[i]);
+    ctx.closePath();
+    ctx.fillStyle='rgba(255,236,156,.28)';
+    ctx.fill();
+    ctx.lineJoin='round';
+    ctx.lineWidth=4*unit;
+    ctx.strokeStyle='#181c1d';
+    ctx.stroke();
+    ctx.lineWidth=2*unit;
+    ctx.strokeStyle='#fff594';
+    ctx.stroke();
+  }
+  for(const i of selected) data.zones[i].outline.forEach(outline);
+  if(editing!==null) zone=data.zones[editing];
+  if(zone && !selected.has(zone.i)) zone.outline.forEach(outline);
+  if(path) outline(path);
+  if(dragBox) {
+    const {x0,y0,x1,y1}=dragBox;
+    outline([[x0,y0],[x1,y0],[x1,y1],[x0,y1]]);
+  }
 }
 
+const snapOn=e=>$('#snapChk').checked && !e.altKey;
+const target=(e,x,y)=>pick==='sam_poster' && snapOn(e)
+  ? targetAt(data,x,y,8*data.w/$('#scanImg').getBoundingClientRect().width) : null;
+$('#scanImg').onload=()=>paint();
+$('#scanImg').onpointerleave=()=>{ if(!dragBox) { paint(); hint(); } };
+$('#snapChk').onchange=()=>{ paint(); hint(); };
+new ResizeObserver(()=>paint()).observe($('#scanImg'));
+
 $('#scanImg').onpointerdown = e => {
-  if (!data || busy) return;
-  const [x, y] = imgCoords(e);
-  if (pick === 'box') {
-    dragBox = { x0: x, y0: y, x1: x, y1: y };
-    $('#scanImg').setPointerCapture(e.pointerId);
-    drawBoxPreview();
-  }
+  if (!data || busy || pick!=='box') return;
+  const [x,y]=imgCoords(e);
+  dragBox={x0:x,y0:y,x1:x,y1:y,snap:snapOn(e)};
+  $('#scanImg').setPointerCapture(e.pointerId);
+  paint();
 };
 
 $('#scanImg').onpointermove = e => {
-  if (!dragBox) return;
-  const [x, y] = imgCoords(e);
-  dragBox.x1 = x;
-  dragBox.y1 = y;
-  drawBoxPreview();
+  if(!data || busy) return;
+  const [x,y]=imgCoords(e);
+  if (dragBox) { dragBox.x1=x; dragBox.y1=y; paint(); return; }
+  if(pick!=='sam_poster') return;
+  const match=target(e,x,y);
+  paint(match?.zone,match?.path);
+  if(match?.zone) $('#scanHint').textContent='클릭해 '+(match.zone.i+1)+'번 분류 수정 · '+kindInput(match.zone.i).value;
+  else if(match) $('#scanHint').textContent='클릭하면 표시된 범위 안에서 윤곽을 찾습니다';
+  else hint();
 };
 
-$('#scanImg').onpointercancel = () => {
-  dragBox = null;
-  drawBoxPreview();
-};
+$('#scanImg').onpointercancel = () => { dragBox=null; paint(); };
 
 $('#scanImg').onpointerup = async e => {
-  if (!data || busy) return;
-  const [x, y] = imgCoords(e);
-  if (pick === 'box' && dragBox) {
-    const b = dragBox;
-    dragBox = null;
-    drawBoxPreview();
-    if (Math.abs(b.x1 - b.x0) < 10 || Math.abs(b.y1 - b.y0) < 10) return;
-    busy = true;
-    $('#scanView').classList.add('working');
-    try { show(await api('point', { kind: 'box', x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1 })); }
-    catch (err) { status(err.message); }
-    busy = false;
-    $('#scanView').classList.remove('working');
+  if (!data || busy || e.button!==0) return;
+  const [x,y]=imgCoords(e);
+  const match=target(e,x,y);
+  if(match?.zone) {
+    const input=kindInput(match.zone.i);
+    input.scrollIntoView({block:'nearest'});
+    input.focus({preventScroll:true});
+    input.select();
     return;
   }
-  busy = true;
+  let payload={kind:pick,x,y};
+  if (pick==='box') {
+    const box=dragBox;
+    dragBox=null;
+    paint();
+    if(!box || Math.abs(x-box.x0)<8 || Math.abs(y-box.y0)<8) return;
+    payload={kind:'box', ...box, x1:x,y1:y,replace:editing,snap:box.snap && snapOn(e)};
+  } else if (match) payload={kind:'box', ...match.box, snap:true};
+  if (pick==='camera' && data.zones.length && !confirm('카메라를 옮기면 현재 영역이 지워집니다. 계속할까요?')) return;
+  busy=true;
   $('#scanView').classList.add('working');
-  try { show(await api('point', { kind: pick, x, y })); }
-  catch (err) { status(err.message); }
-  busy = false;
+  try {
+    const d=await api('point',payload);
+    const idx=payload.replace;
+    if(idx!=null) {
+      const before=keyOf(data.zones[idx]), after=keyOf(d.zones[idx]);
+      for(const map of [zoneNames,zoneKinds]) {
+        if(map.has(before)) map.set(after,map.get(before));
+      }
+      setPick('sam_poster');
+    }
+    show(d);
+    const added=idx==null && ['sam_poster','box'].includes(payload.kind);
+    if(added) $('#zoneList').scrollTop=$('#zoneList').scrollHeight;
+    status(d.msg || (added?'영역을 추가했습니다. 이름과 분류를 확인하세요.':$('#pickNote').textContent));
+  } catch(err) { status(err.message); }
+  busy=false;
   $('#scanView').classList.remove('working');
 };
 
-async function autoPosters(fast) {
+async function detectAreas(fast) {
   if (!data || busy) return;
   if (!data.camera) { status('먼저 사진에서 카메라 위치를 한 번 클릭하세요.'); return; }
+  if(data.zones?.length && !confirm('현재 영역을 새 탐지 결과로 교체할까요?')) return;
   busy = true;
+  setView('photo');
+  setPick('sam_poster');
   $('#scanView').classList.add('working');
-  status('AI가 포스터를 자동 탐지 중…');
+  const mode=fast ? $('#areaMode').value : 'poster';
+  const start=performance.now();
+  const progress=()=>status('영역을 찾고 분류하는 중 · '+Math.floor((performance.now()-start)/1000)+'초');
+  progress();
+  const timer=setInterval(progress,1000);
   try {
-    const d = await api('auto_posters?fast='+fast, {});
+    const d = await api(mode==='poster' ? 'auto_posters?fast='+fast : 'areas?fine='+(mode==='fine'), {});
     show(d);
-    status(d.msg || '포스터 자동 탐지 완료');
+    status(d.msg || '관심 영역 탐지 완료');
   } catch (err) { status(err.message); }
+  clearInterval(timer);
   busy = false;
   $('#scanView').classList.remove('working');
 };
 
-$('#autoPosterBtn').onclick=()=>autoPosters(true);
-$('#deepScan').onclick=()=>autoPosters(false);
+$('#autoPosterBtn').onclick=()=>detectAreas(true);
+$('#deepScan').onclick=()=>detectAreas(false);
 $('#undoBtn').onclick = async () => {
   if (!data || busy) return;
   busy = true;
@@ -326,14 +483,19 @@ $('#scaleBtn').onclick = async () => {
 
 $('#saveBtn').onclick = async () => {
   if (!data || busy) return;
+  const title=$('#titleIn').value.trim() || '컴에듀니온 부스';
+  const slug=title.replace(/[^0-9A-Za-z가-힣_-]+/g,'_').slice(0,40);
+  const existing=[...$('#sceneSel').options].some(o=>o.value.toLowerCase()===slug.toLowerCase()+'.json');
+  if(existing && !confirm('같은 이름의 저장된 공간을 덮어쓸까요?')) return;
   const names = (data.zones || []).map(z => z.name);
-  document.querySelectorAll('#zoneList input').forEach(inp => {
+  document.querySelectorAll('#zoneList .zone-name').forEach(inp => {
     const i = +inp.dataset.i;
     if (inp.value.trim()) names[i] = inp.value.trim();
   });
+  const categories=data.zones.map(z=>kindInput(z.i).value.trim() || '미분류');
   busy = true;
   try {
-    const r = await api('save', { title: $('#titleIn').value.trim() || '컴에듀니온 부스', names });
+    const r = await api('save', { categories, title, names });
     stepTo(4);
     status(r.msg);
     window.dispatchEvent(new CustomEvent('scene-saved', { detail: r.file }));
