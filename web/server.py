@@ -13,6 +13,7 @@ import asyncio
 import base64
 import io
 import json
+import os
 import re
 import shutil
 import sys
@@ -22,6 +23,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+if sys.platform == "win32":
+    os.environ.setdefault("OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS", "0")
 import cv2
 import numpy as np
 import torch
@@ -898,6 +901,7 @@ async def gaze_set_scene(p: dict):
 
 @app.post("/api/gaze/start")
 async def gaze_start(p: dict):
+    named = ""
     cam_ids = [int(x) for x in (p.get("cams") or [0])]
     hfovs = [float(x) for x in (p.get("hfovs") or [70.0] * len(cam_ids))]
     if len(hfovs) != len(cam_ids) or not all(0 < angle < 180 for angle in hfovs):
@@ -911,6 +915,16 @@ async def gaze_start(p: dict):
         sp = SCENES / Path(p["scene"]).name
         if sp.exists():
             sc = load_scene(sp)
+            profile = sc.get("input") or {}
+            if sys.platform == "win32" and profile.get("device") and not p.get("manual_camera"):
+                from windows_camera import resolve_camera
+                named = profile["device"]
+                try:
+                    cam_ids = [await run_in_threadpool(resolve_camera, named)]
+                except (OSError, ValueError) as e:
+                    err(e)
+                hfovs = [float(profile["hfov"])]
+                flips = flips[:1]
             G().configure_scene(sc.get("zones", []), sc.get("cams"), tol_deg=tol)
     if p.get("pitch") is not None:
         G().set_tilt(float(np.clip(p["pitch"], -45, 45)))
@@ -920,10 +934,11 @@ async def gaze_start(p: dict):
     try:
         det = await run_in_threadpool(G().detector)
         det.precise = bool(p.get("precise", det.use_cuda))
-        await run_in_threadpool(G().start_cameras, cam_ids, hfovs, flips, blur)
+        await run_in_threadpool(G().start_cameras, cam_ids, hfovs, flips, blur, named=bool(named))
     except Exception as e:
         err(e)
-    return {"ok": True, "cams": cam_ids, "device": "CUDA GPU" if G().detector().use_cuda else "CPU"}
+    return {"ok": True, "cams": cam_ids, "camera_name": named,
+            "device": "CUDA GPU" if G().detector().use_cuda else "CPU"}
 
 
 @app.post("/api/gaze/stop")

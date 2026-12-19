@@ -630,7 +630,19 @@ def probe_cameras(max_idx: int = 5) -> list[dict[str, Any]]:
     return found
 
 
-def open_cam_capture(idx: int, width: int = 960, height: int = 540) -> cv2.VideoCapture | None:
+def open_cam_capture(idx: int, width: int = 960, height: int = 540, *,
+                     named: bool = False) -> cv2.VideoCapture | None:
+    if named:
+        # DirectShow can number devices differently. Open the requested MSMF mode once.
+        cap = cv2.VideoCapture(idx, cv2.CAP_MSMF, [
+            cv2.CAP_PROP_FRAME_WIDTH, 1280, cv2.CAP_PROP_FRAME_HEIGHT, 720])
+        if cap.isOpened():
+            for _ in range(12):
+                ok, frame = cap.read()
+                if ok and frame is not None:
+                    return cap
+        cap.release()
+        return None
     backends = [("MSMF", cv2.CAP_MSMF), ("DSHOW", cv2.CAP_DSHOW)] if sys.platform == "win32" else [("AUTO", cv2.CAP_ANY)]
     for _, be in backends:
         cap = cv2.VideoCapture(idx, be)
@@ -650,10 +662,10 @@ def open_cam_capture(idx: int, width: int = 960, height: int = 540) -> cv2.Video
 
 
 class _CamGrabber:
-    def __init__(self, idx: int, max_w: int = 960, max_h: int = 540):
+    def __init__(self, idx: int, max_w: int = 960, max_h: int = 540, *, named=False):
         self.idx = idx
         self.max_w = max_w
-        self.cap = open_cam_capture(idx, max_w, max_h)
+        self.cap = open_cam_capture(idx, max_w, max_h, named=named)
         self.ok = self.cap is not None
         self._latest: tuple[float, np.ndarray | None] = (0.0, None)
         self._stop = False
@@ -743,7 +755,8 @@ class GazeService:
             self.flips.append((False, False))
 
     def start_cameras(self, cam_ids: list[int], hfovs: list[float] | None = None,
-                      flips: list[tuple[bool, bool]] | None = None, privacy_blur: bool = False):
+                      flips: list[tuple[bool, bool]] | None = None, privacy_blur: bool = False,
+                      named: bool = False):
         self.stop_cameras()
         self.detector()  # 모델 선로딩
         self.privacy_blur = privacy_blur
@@ -762,7 +775,7 @@ class GazeService:
         while len(self.flips) < len(self.cam_ids):
             self.flips.append((False, False))
 
-        self.grabbers = [_CamGrabber(cid) for cid in self.cam_ids]
+        self.grabbers = [_CamGrabber(cid, named=named) for cid in self.cam_ids]
         for g in self.grabbers:
             g.start()
         if not any(g.ok for g in self.grabbers):

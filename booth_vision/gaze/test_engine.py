@@ -9,6 +9,7 @@ from engine import GazeService, MultiPersonTracker, angular_rms, _CamGrabber, ga
 from geometry import ray_from_angles
 from multiview import Cam
 from side_profile import SideProfile, fit_side_profile
+from windows_camera import resolve_camera
 
 ZONE = dict(name="A", x=0, y=0, d=0, w=30, h=40)
 
@@ -19,6 +20,24 @@ def observation(x, yaw=0, score=.99, depth=160):
 
 
 class TrackingTests(unittest.TestCase):
+    def test_named_camera_follows_reordering_and_fails_closed(self):
+        with patch('windows_camera.camera_names', return_value=['Built-in', 'External']):
+            self.assertEqual(resolve_camera('external'), 1)
+        with patch('windows_camera.camera_names', return_value=['External', 'Built-in']):
+            self.assertEqual(resolve_camera('External'), 0)
+        for names in (['Built-in'], ['External', 'External']):
+            with patch('windows_camera.camera_names', return_value=names):
+                with self.assertRaises(ValueError):
+                    resolve_camera('External')
+
+    def test_named_camera_does_not_try_another_backend(self):
+        with patch('engine.cv2.VideoCapture') as factory:
+            factory.return_value.isOpened.return_value = False
+            device = _CamGrabber(1, named=True)
+            self.assertFalse(device.ok)
+            factory.assert_called_once()
+            factory.return_value.release.assert_called_once()
+
     def test_strict_border_disables_sticky_target(self):
         # 직전 구역의 가장자리 바깥 약 1도로 옮겨도 0도 판정에서는 즉시 제외한다.
         tracker = MultiPersonTracker([ZONE], tol_deg=0)
