@@ -214,7 +214,11 @@ async function useScene(file) {
   if(s.board && !/^data:image\/jpeg;base64,/i.test(s.board.img)) delete s.board;
   viewer.setScene(s);
   setupBoardMap(s.board);
-  if(s.board || s.panel){
+  const guided=!!s.panel && products().length>=2;
+  $('#lensBtn').textContent=guided?'3점 보정':'렌즈 보정';
+  $('#lensBtn').title=guided?'렌즈 → 왼쪽 단 중앙 → 오른쪽 단 중앙을 차례로 바라보세요':'렌즈를 2초간 응시하세요';
+  $('#distanceTools').hidden=!guided;
+  if(s.board){
     state.autoHidCloud=$('#cloudChk').checked;
     viewer.setCloudVisible(false);
     $('#cloudChk').checked=false;
@@ -238,7 +242,7 @@ function cameraReady(){
   $('#lensBtn').hidden=$('#quickVerifyBtn').hidden=true;
   syncMode('카메라 대기',state.scene?.board || state.file==='gallery.json'
     ? '예시 배치 · 현장에서는 공간 스캔부터 시작하세요.' : state.scene?.panel
-    ? '카메라 시작 후 관람객을 선택하고 렌즈 보정을 눌러 주세요.' : '카메라 시작을 누르면 관람객을 찾습니다.');
+    ? '카메라 시작 후 관람객을 선택하고 3점 보정을 눌러 주세요.' : '카메라 시작을 누르면 관람객을 찾습니다.');
 }
 function startPreview(){
   if(!state.scene) return;
@@ -299,7 +303,7 @@ $('#probeBtn').onclick = async ()=>{
   finally { showFieldsOfView(); setBusy(false); }
 };
 window.addEventListener('pagehide',()=>{
-  if(state.running) navigator.sendBeacon('/api/gaze/stop');
+  if(state.running && !state.joined) navigator.sendBeacon('/api/gaze/stop');
 });
 
 /* ───────── 소스 전환 ───────── */
@@ -402,13 +406,27 @@ function openWS() {
 }
 
 function applyLivePayload(d) {
+  if(state.joined && !state.received) {
+    const names=Object.keys(d.totals || {});
+    if(!names.length) return;
+    if(names.length!==products().length || products().some(z=>!names.includes(z.name))) {
+      stopAll();
+      toast('다른 공간에서 측정 중입니다. 기존 시연 창을 확인하세요.');
+      return;
+    }
+    state.received=true;
+    state.lastResult=d.result_id;
+  }
   if (d.result_id && d.result_id!==state.lastResult) {
     state.lastResult=d.result_id;
-    finishCue(true);
-    const v=d.verify_result;
-    toast(d.calib_msg || v?.msg,3800);
-    if(v?.ok) { state.verifyHistory.unshift(v); renderVerifyBox(v); }
-    else $('#verifyResult').textContent=d.calib_msg || v?.msg;
+    if(guidance && d.calib_msg) advanceGuide(d.calib_msg);
+    else {
+      finishCue(true);
+      const v=d.verify_result;
+      toast(d.calib_msg || v?.msg,3800);
+      if(v?.ok) { state.verifyHistory.unshift(v); renderVerifyBox(v); }
+      else $('#verifyResult').textContent=d.calib_msg || v?.msg;
+    }
   }
   const missing = d.offline_cams || [];
   const noSignal = missing.length>0 && missing.length===d.cams?.length;
@@ -440,7 +458,12 @@ function applyLivePayload(d) {
 }
 
 async function startServerCam() {
-  if (state.running) { await stopAll(); syncMode('측정 종료','리포트에서 이번 체험을 확인하세요.'); return; }
+  if (state.running) {
+    const joined=state.joined;
+    await stopAll();
+    syncMode(joined?'연결 종료':'측정 종료',joined?'기존 시연 창에서 계속 측정합니다.':'리포트에서 이번 체험을 확인하세요.');
+    return;
+  }
   setBusy(true);
   if(exhibitionOrbit) viewer.setOrbit(false);
   state.preview=null;
@@ -486,7 +509,7 @@ async function startServerCam() {
     state.verifyHistory=[];
     $('#verifyResult').textContent='검증할 사람과 영역을 선택하세요.';
     openWS();
-    toast('관람객 번호를 선택하고 렌즈 보정으로 시작하세요.');
+    toast(state.scene.panel?'관람객 선택 후 3점 보정 · 렌즈 → 왼쪽 단 중앙 → 오른쪽 단 중앙':'관람객 번호를 선택하고 렌즈 보정으로 시작하세요.');
   } catch (err) {
     toast(err.message, 3600);
     $('#runBtn').textContent = '카메라 시작';
@@ -1000,7 +1023,9 @@ $('#simDemoBtn').onclick = () => {
 
 /* ───────── 공통 제어 · 보정 · 검증 ───────── */
 async function stopAll() {
-  const wasRunning=state.running;
+  const wasRunning=state.running && !state.joined;
+  state.joined=false;
+  clearInterval(state.joinTimer);
   if(state.inspection) endInspection();
   $('#streamMeter').hidden=$('#performance').hidden=true;
   state.inspectionResult=null;
@@ -1091,12 +1116,75 @@ function beep(hz) {
   osc.stop(t+.25);
 }
 function finishCue(done=false) {
+  if(guidance) {
+    clearTimeout(guidance.timeout);
+    guidance=null;
+    $('#aimGuide').hidden=true;
+    $('#lensBtn').disabled=false;
+  }
   clearTimeout(cueTimer);
   clearInterval(state.countdown);
   if(done) beep(480);
 }
 
+let guidance=null;
+async function guidePanel(){
+  if(!state.running || guidance) return;
+  const id=state.selectedId;
+  if(!state.liveState.people.some(p=>p.visible && p.id===id)) return toast('먼저 카메라에 보이는 관람객을 선택하세요.');
+  const areas=products().slice().sort((a,b)=>a.x-b.x);
+  const steps=[
+    {kind:'lens',label:'상단 카메라 렌즈'},
+    {kind:'zone',label:'포스터 왼쪽 단 중앙',target:areas[0].name},
+    {kind:'zone',label:'포스터 오른쪽 단 중앙',target:areas.at(-1).name},
+  ];
+  if($('#toneChk').checked && window.AudioContext){
+    try { audio ??= new AudioContext(); await audio.resume(); } catch { toast('화면 안내에 맞춰 주세요.'); }
+  }
+  finishCue();
+  guidance={id,steps,index:0};
+  $('#lensBtn').disabled=true;
+  guideStep(guidance);
+}
+
+async function guideStep(session){
+  if(!state.running || !state.liveState.people.some(p=>p.visible && p.id===session.id)){
+    finishCue(); toast('같은 관람객을 찾을 수 없어 보정을 중단했어요.'); return;
+  }
+  const step=session.steps[session.index], duration=1.7;
+  try {
+    await post('calibrate',{kind:step.kind,person:session.id,target:step.target,duration});
+  } catch(err) { if(session===guidance){finishCue();toast(err.message);} return; }
+  if(session!==guidance) return;
+  const start=performance.now()+800;
+  beep([580,760,940][session.index]);
+  cueTimer=setTimeout(()=>beep(1110),800);
+  $('#aimGuide').hidden=false;
+  $('#aimPlan').textContent='렌즈 → 왼쪽 단 중앙 → 오른쪽 단 중앙';
+  const display=()=>{
+    const t=performance.now()-start;
+    $('#aimTime').value=Math.max(0,Math.min(1,t/(duration*1000)));
+    $('#aimText').textContent='#'+session.id+'  ·  '+(session.index+1)+'/3  '+step.label+(t<0?'  준비':'  응시');
+  };
+  display();
+  state.countdown=setInterval(display,80);
+  session.timeout=setTimeout(()=>{finishCue();toast('연결을 확인하고 3점 보정을 다시 시작하세요.');},7500);
+}
+
+function advanceGuide(msg){
+  clearTimeout(guidance.timeout);
+  clearTimeout(cueTimer);
+  clearInterval(state.countdown);
+  if(!msg.includes('보정 완료') || ++guidance.index===guidance.steps.length){
+    const ok=msg.includes('보정 완료');
+    finishCue(true);
+    $('#verifyResult').textContent=msg;
+    toast(ok?msg+' · 3초 검증으로 확인하세요.':msg,3800);
+  } else guideStep(guidance);
+}
+
 async function measure(kind){
+  if(guidance && kind!=='reset') return toast('3점 보정이 끝난 후에 측정하세요.');
   if(!state.running) return toast('시선 지도에서 카메라를 켜 주세요.');
   const target=$('#verifyZoneSel').value;
   const person=+$('#verifyPerson').value;
@@ -1121,7 +1209,7 @@ async function measure(kind){
     const end=performance.now()+duration*1000+800;
     const display=()=>{
       const left=Math.max(0,(end-performance.now())/1000);
-      const aim=kind==='lens'?'카메라 렌즈를':target+' 중앙을';
+      const aim=kind==='lens'?'카메라 렌즈를':kind==='dist'?'정면 1m에서 렌즈를':target+' 중앙을';
       const text='#'+person+' · '+aim+' 바라보세요  '+(left>duration?'준비':left.toFixed(1)+'초');
       $('#verifyResult').textContent=text;
       toast(text,850);
@@ -1130,8 +1218,13 @@ async function measure(kind){
     display(); state.countdown=setInterval(display,100);
   } catch(e){toast(e.message);}
 }
-$('#lensBtn').onclick=()=>measure('lens');
-$('#quickVerifyBtn').onclick=()=>document.querySelector('[data-page="report"]').click();
+$('#lensBtn').onclick=()=>state.scene?.panel && products().length>=2 ? guidePanel() : measure('lens');
+$('#singleLensBtn').onclick=()=>{ $('#gearPop').hidden=true; measure('lens'); };
+$('#distBtn').onclick=()=>{ $('#gearPop').hidden=true; measure('dist'); };
+$('#quickVerifyBtn').onclick=()=>{
+  document.querySelector('[data-page="report"]').click();
+  $('.verify-panel').scrollIntoView({block:'start'});
+};
 $('#calZoneBtn').onclick=()=>measure('zone');
 $('#verifyBtn').onclick=()=>measure('verify');
 $('#calResetBtn').onclick=()=>measure('reset');
@@ -1299,8 +1392,17 @@ function renderDashboard() {
   }
   focus.querySelector('.detail').textContent=shift ? (z?'직접 판정 '+z.name+'번':'교점 이동 감지')+' · '+shift.toward+'번 응시 미확인' : span
     ? (span.pending?'같은 영역에 다시 잡히면 연속 여부를 확인합니다.':'경계 밖 추정 시간을 포함한 길이입니다.')
-    : sp ? '추정 거리 '+Math.round(Math.hypot(...sp.pos_cm))+' cm'+
+    : sp ? '정면 거리 '+Math.round(sp.pos_cm[2])+' cm'+
     (sp.jitter_deg!=null?'   ·   지터 '+sp.jitter_deg.toFixed(2)+'°':'')+(sp.calibrated?'   ·   보정됨':''):'';
+  if(sp && !z && state.scene?.panel && sp.gaze_state==='FIXATION'){
+    const b=state.scene.panel, p=boardPoint(b,sp);
+    if(p && !p.inside){
+      const dx=Math.abs(p.x-b.x)-b.w/2, dy=Math.abs(p.y-b.y)-b.h/2;
+      const offset=[dx>0?(p.x<b.x?'왼쪽 ':'오른쪽 ')+Math.ceil(dx)+'cm':'',
+        dy>0?(p.y<b.y?'아래 ':'위 ')+Math.ceil(dy)+'cm':''].filter(Boolean).join(' · ');
+      focus.querySelector('.detail').textContent+=' · 추정 이탈 '+offset;
+    }
+  }
   const totals=st.totals||{};
   const areas=products();
   const ps=byKind ? groupAttention(state.scene,totals) : areas.slice().sort((a,b)=>(totals[b.name]||0)-(totals[a.name]||0));
@@ -1573,6 +1675,25 @@ window.addEventListener('scene-saved', async e => {
     $('#sceneSel').value = b4.file;
     await useScene(b4.file);
     const sampleKey=params.get('stream') || params.get('sample');
+    // A second local report tab must not reopen or close the exhibition camera.
+    if(!sampleKey && params.get('join')==='1' && state.scene?.panel) {
+      const sys=await fetch('/api/system',{cache:'no-store'}).then(r=>r.json()).catch(()=>null);
+      if(sys?.gaze_running && !state.running && state.file===b4.file && state.src==='server_cam'){
+        state.joined=state.running=true;
+        state.received=false;
+        state.cameraLabel='실시간 · CAM '+sys.cam_ids.join(' + ');
+        $('#runBtn').textContent='연결 종료';
+        $('#lensBtn').hidden=$('#quickVerifyBtn').hidden=false;
+        openWS();
+        state.joinTimer=setInterval(async()=>{
+          const live=await fetch('/api/system',{cache:'no-store'}).then(r=>r.json()).catch(()=>null);
+          if(state.joined && live?.gaze_running===false) {
+            await stopAll();
+            cameraReady();
+          }
+        },3000);
+      }
+    }
     const item=state.samples.find(s=>s.file===sampleKey);
     if(item){
       await setSource('video');

@@ -47,6 +47,13 @@
             <button class="mini" id="probeBtn">탐색</button>
           </div>
           <div class="pop-row" id="fovGroup"></div>
+          <div id="distanceTools" hidden>
+            <div class="pop-row">
+              <button class="mini" id="distBtn">1m 거리 보정</button>
+              <button class="mini" id="singleLensBtn">렌즈만 보정</button>
+            </div>
+            <p class="note">거리 보정은 렌즈 정면 1m에 선 사람이 렌즈를 볼 때만 사용하세요. 카메라 전체에 적용됩니다. 이후 개인별 3점 보정을 진행하세요.</p>
+          </div>
           <div class="pop-row">
             <label for="tolSlider">영역 허용각</label>
             <input type="range" id="tolSlider" min="0" max="25" value="0" step="1">
@@ -231,6 +238,11 @@
 
     <div class="stage">
       <div id="booth3d"></div>
+      <div id="aimGuide" hidden role="status">
+        <strong id="aimText"></strong>
+        <span id="aimPlan"></span>
+        <progress id="aimTime" max="1" value="0"></progress>
+      </div>
       <div class="stage-caption">
         <div class="stage-state"><span class="source-indicator" id="modeLabel">카메라 대기</span></div>
         <label class="scene-pick">

@@ -224,20 +224,23 @@ export class BoothViewer3D {
       const pos = new Float32Array(n * 3);
       const col = new Float32Array(n * 3);
       const tmp = new THREE.Color();
+      let count=0;
       for (let i = 0; i < n; i++) {
-        pos[i * 3] = pts.x[i];
-        pos[i * 3 + 1] = pts.y[i];
-        pos[i * 3 + 2] = pts.d[i];
+        // Suppress the scanned tripod where the solid easel is displayed.
+        if(s.panel && Math.abs(pts.x[i]-s.panel.x)<s.panel.w*.64 && pts.d[i]>-58) continue;
+        const j=3*count++;
+        pos[j] = pts.x[i];
+        pos[j+1] = pts.y[i];
+        pos[j+2] = pts.d[i];
         tmp.set(pts.c[i] || '#9aa8bd');
         tmp.convertLinearToSRGB();
-        col[i * 3] = tmp.r;
-        col[i * 3 + 1] = tmp.g;
-        col[i * 3 + 2] = tmp.b;
+        if(s.panel) tmp.multiplyScalar(.58).addScalar(.39);
+        tmp.toArray(col,j);
       }
       const geo = new THREE.BufferGeometry();
-      geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-      geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
-      const mat = makeSoftSplatMaterial(12, .16);
+      geo.setAttribute('position', new THREE.BufferAttribute(pos.subarray(0,3*count), 3));
+      geo.setAttribute('color', new THREE.BufferAttribute(col.subarray(0,3*count), 3));
+      const mat = s.panel ? makeSoftSplatMaterial(10,.11) : makeSoftSplatMaterial(12,.16);
       mat.depthWrite=false;
       const cloudPts = new THREE.Points(geo, mat);
       cloudPts.renderOrder=-2;
@@ -739,7 +742,7 @@ export class BoothViewer3D {
       const on = !!zone && !!p.hit_cm && p.visible !== false;
       // 허용각으로 선택된 경계점이 광선의 실제 교점처럼 보이지 않게 한다.
       const ray=new THREE.Vector3(...(p.ray || [0,0,-1])).normalize();
-      const b=this.sceneData?.board;
+      const b=this.sceneData?.board || this.sceneData?.panel;
       const point=boardPoint(b,p);
       if(point) node.target.set(point.x,point.y,b.d);
       else if(on) node.target.set(...p.hit_cm);

@@ -6,7 +6,8 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 from engine import GazeService, MultiPersonTracker, angular_rms, _CamGrabber, gaze_local_angles
-from geometry import ray_from_angles
+from geometry import angles_of, hit_test_3d, ray_from_angles
+from gaze_calib import apply_mapping
 from multiview import Cam
 from side_profile import SideProfile, fit_side_profile
 from windows_camera import resolve_camera
@@ -186,6 +187,35 @@ class TrackingTests(unittest.TestCase):
         self.assertEqual(state["people"][0]["id"], 1)
         self.assertEqual(tracker.totals["A"], dwell)
         self.assertEqual(tracker.step([observation(0)], [], 4)["people"][0]["id"], 2)
+
+    def test_panel_scale_with_held_out_lower_corner(self):
+        # Simulate a known scale error. The bottom-left probe is never used to fit.
+        service = GazeService()
+        zones = [dict(name=str(i), x=x, y=-56, d=-3, w=28, h=118)
+                 for i, x in enumerate([-28, 0, 28])]
+        service.configure_scene(zones)
+        tracker = service.tracker
+        tracker.step([observation(0)], service.cams, 0)
+        person = tracker.visitors[1]
+        head = np.array([0., -23., 160.])
+
+        def measured(point):
+            yaw, pitch = angles_of(np.asarray(point) - head)
+            return yaw*1.3+2, pitch*1.3-3
+
+        def hit(point):
+            ray = ray_from_angles(*apply_mapping(person.mapping, *measured(point)))
+            return hit_test_3d(head, ray, zones, tol_deg=0)[0]
+
+        probe = [-38, -109, -3]
+        for index, point in [(None, [0, 0, 0]), (0, [-28, -56, -3]), (2, [28, -56, -3])]:
+            raw = ray_from_angles(*measured(point))
+            service._finish_calib(dict(person=1, kind='lens' if index is None else 'zone',
+                                       target=str(index), frames=10, samples=[(head, raw, raw)]*10))
+            if index is None:
+                self.assertIsNone(hit(probe))
+        self.assertEqual(hit(probe)['name'], '0')
+        self.assertIsNone(hit([-50, -122, -3]))
 
     def test_personal_calibration(self):
         service = GazeService()
