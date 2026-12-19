@@ -209,12 +209,17 @@ export class BoothViewer3D {
 
     // 1. 바닥 그리드
     this.envGroup.add(floorPlane(this.floorY));
-    if (s.mesh) this.cloudGroup.add(surface(s.mesh));
+    if (s.mesh) {
+      const model=surface(s.mesh);
+      if(s.panel) model.material.polygonOffset=false;
+      (s.panel ? this.envGroup : this.cloudGroup).add(model);
+    }
+    if (s.panel) this._easel(s.panel);
     this.cloudGroup.visible = this.showCloud;
 
     // 2. 포인트 클라우드
     const pts = s.points;
-    if (!s.mesh && pts?.x?.length) {
+    if ((!s.mesh || s.panel) && pts?.x?.length) {
       const n = pts.x.length;
       const pos = new Float32Array(n * 3);
       const col = new Float32Array(n * 3);
@@ -314,8 +319,9 @@ export class BoothViewer3D {
       glowFrame.position.z = 1.0;
       g.add(glowFrame);
 
-      const label = s.board ? makeSpriteLabel(z.name,'#ffffff','#22221e',31) : makeSpriteLabel(z.name);
-      label.scale.multiplyScalar(1.52);
+      const label = s.panel ? makeSpriteLabel(z.caption || z.name,'#ffffff',z.color,30)
+        : s.board ? makeSpriteLabel(z.name,'#ffffff','#22221e',31) : makeSpriteLabel(z.name);
+      label.scale.multiplyScalar(s.panel ? 1.35 : 1.52);
       const pool = new THREE.Mesh(new THREE.PlaneGeometry(z.w*2,Math.max(135,z.h*2)),
         new THREE.MeshBasicMaterial({color,map:this.glowTex,transparent:true,depthWrite:false,
           opacity:.1}));
@@ -326,7 +332,7 @@ export class BoothViewer3D {
         transparent:true,blending:THREE.AdditiveBlending,depthWrite:false,opacity:.1}));
       wash.scale.set(z.w*2.4,z.h*1.9,1); wash.position.z=-4; g.add(wash);
       label.position.set(0, s.board ? s.board.y+s.board.h/2+10-z.y : z.h/2+12, 2);
-      if(s.board){
+      if(s.board || s.panel){
         fillMesh.position.z=.2;
         pool.visible=wash.visible=false;
       }
@@ -363,12 +369,16 @@ export class BoothViewer3D {
       ]);
       const fg = new THREE.BufferGeometry();
       fg.setAttribute('position', new THREE.BufferAttribute(fovPts, 3));
-      cg.add(new THREE.LineSegments(fg, new THREE.LineBasicMaterial({ color: 0x2c3130, transparent: true, opacity: 0.18 })));
+      cg.add(new THREE.LineSegments(fg, new THREE.LineBasicMaterial({ color: 0x2c3130, transparent: true, opacity: s.panel ? 0 : 0.18 })));
 
       const lbl = makeSpriteLabel(c.name, '#33332e', null, 30);
       lbl.position.set(0, -10, 0);
       lbl.scale.multiplyScalar(1.1);
       cg.add(lbl);
+      if (s.panel && c.name==='CAM0') {
+        lbl.visible=false;
+        cg.scale.setScalar(.72);
+      }
       this.camGroup.add(cg);
     }
 
@@ -508,6 +518,11 @@ export class BoothViewer3D {
     const offset = this.preset === 'top' ? [0,1,.04] : this.preset === 'front' ? [0,.035,1] : side ? [.76,.49,.66] : [.25,.46,.89];
     const axis=new THREE.Vector3(...offset).normalize();
     let radius=side && this.camera.aspect>1.15 ? distance*.92 : distance;
+    if (this.sceneData.panel && this.preset!=='top' && !this.crowdBounds) {
+      center.set(cx,this.floorY*.48,38);
+      axis.set(this.preset==='front' ? 0 : .24,this.preset==='front' ? .035 : .28,1).normalize();
+      radius=Math.max(320,170/this.camera.aspect);
+    }
     if(this.crowdBounds){
       // Project the board, ID labels and feet into the actual camera frustum.
       // The effective aspect already excludes the live video pane.
@@ -775,7 +790,7 @@ export class BoothViewer3D {
       z.intensity += (z.target-z.intensity)*alpha;
       const v=z.intensity;
       if(z.imgMesh) z.imgMesh.material.opacity=.92+.08*v;
-      if(this.sceneData?.mesh) z.fillMat.opacity=(this.showCloud ? 0 : .22)+.17*v;
+      if(this.sceneData?.mesh) z.fillMat.opacity=(this.showCloud || this.sceneData.panel ? 0 : .22)+.17*v;
       z.wash.material.opacity=.03+.13*v;
       z.pool.material.opacity=.02+.12*v;
       z.glowFrame.material.opacity=v*(.58+.2*Math.sin(3*t));

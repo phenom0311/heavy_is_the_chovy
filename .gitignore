@@ -13,3 +13,5 @@ web_demo/mediapipe/
 booth_vision/demo/output/
 web_demo/scene/
 web/samples/
+booth_now/
+web/scenes/*.local.json
