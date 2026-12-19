@@ -403,7 +403,34 @@ input[type=checkbox],input[type=range]{accent-color:var(--acc);margin:0;min-heig
 #uploadMsg:empty{display:none}
 .scan-main,.report-hero,.report-pane,.report-grid,.ctrl-grp,.report-page{min-width:0}
 .scan-side summary{margin-bottom:12px;line-height:1.7}
-.report-hero.measuring .verify-panel{order:-1}
+.report-hero.measuring .verify-panel{order:0}
+.report-head{order:-3}
+.report-kpis{order:-2}
+#attentionReport{order:-1;display:grid;grid-template-columns:minmax(0, .94fr) minmax(0,1.18fr);gap:clamp(18px,4vw,65px)}
+#attentionReport h3{font-size:19px;letter-spacing:-.05em;margin:0}
+#attentionReport .sec-h{gap:10px;flex-wrap:wrap}
+.heat-column,.time-column{min-width:0}
+#heatPaper{position:relative;display:flex;justify-content:center;background:#ebeae5;padding:16px}
+#heatPaper canvas{display:block;max-width:100%;height:auto;max-height:405px;object-fit:contain}
+#heatPaper canvas:first-child{box-shadow:0 3px 12px #1c241b21}
+#heatDots{position:absolute;top:16px;left:16px;width:calc(100% - 32px);height:calc(100% - 32px)!important}
+.heat-foot{display:flex;align-items:center;justify-content:space-between;font-size:12px;padding-top:10px;color:var(--mut)}
+.heat-foot i{display:inline-block;height:8px;width:66px;margin:0 4px;background:linear-gradient(90deg,#fff2a5,#ff9b1c,#ff2911)}
+.heat-column:not(:has([data-layer=density][aria-pressed=true])) .heat-foot span+span{visibility:hidden}
+#timeShares,#timePeople{display:grid;gap:15px;font-variant-numeric:tabular-nums}
+#timeShares{max-height:260px;overflow:auto;margin-bottom:26px;padding-bottom:22px;border-bottom:1px solid var(--line)}
+#timeShares>div,#timePeople>div{display:grid;align-items:baseline;grid-template-columns:1fr auto 73px;gap:6px 12px}
+#timeShares b{font-weight:600;font-size:16px;overflow-wrap:anywhere}
+#timeShares strong{font-weight:600;font-size:20px}
+#timeShares span,#timePeople b{text-align:right;font-weight:500}
+#timeShares span{color:var(--mut)}
+#timeShares>div>div,#timePeople>div>div{display:flex;height:12px;background:#e9e8e3;grid-column:1/-1;overflow:hidden}
+#timePeople>div{align-items:center;grid-template-columns:60px minmax(0,1fr) 72px}
+#timePeople{color:var(--mut);font-size:14px}
+#timePeople>div>div{grid-column:2;height:17px}
+#timePeople i+i{border-left:2px solid var(--panel)}
+#timePeople b{color:var(--txt)}
+@media(max-width:850px){#attentionReport{grid-template-columns:1fr}#attentionReport h3{font-size:16px}}
 .report-head h2{line-height:1.22;font-size:clamp(32px,3.6vw,58px);letter-spacing:-.075em}
 .verify-panel .sec-h,.report-head{flex-wrap:wrap;gap:20px}
 .share{display:inline-flex;gap:10px;align-items:center}

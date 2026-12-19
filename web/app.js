@@ -6,6 +6,7 @@ import { categoryOf, groupAttention } from './categories.js';
 import { artwork } from './exhibit.js';
 import { boardPoint } from './viewer3d.js';
 import { preview } from './demo.js';
+import { attentionReport } from './attention.js';
 const $ = s => document.querySelector(s);
 const escape = s => String(s ?? '').replace(/[&<>"']/g, x=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[x]));
 const post = async (endpoint,body={}) => {
@@ -1432,7 +1433,7 @@ function renderDashboard() {
   $('#coverage').textContent=tracked ? new Set(seq).size+' / '+areas.length+unit() : '';
   $('#pathLabel').textContent=tracked?'응시 확인':'본 순서';
   $('#path').innerHTML=seq.length ? seq.slice(-5).map(chip).join('<span class="arr">→</span>') : '<span class="note">첫 응시를 기다리고 있어요.</span>';
-  if (!state.videoData && !$('#page-report').hidden) renderReport();
+  if (!state.videoData && !$('#page-report').hidden && performance.now()-(state.lastReport || 0)>300) renderReport();
   const al = st.alerts?.[0];
   if (al) {
     $('#alertStrip').hidden = false;
@@ -1537,6 +1538,7 @@ function renderCategories(totals) {
 }
 
 function renderReport() {
+  state.lastReport=performance.now();
   const st = state.videoData?.summary || state.liveState;
   const demo = state.preview || state.src==='sim';
   $('.report-hero').classList.toggle('measuring',state.running);
@@ -1569,6 +1571,7 @@ function renderReport() {
   $('.verify-panel .ctrl-grp').hidden=!state.running;
   const ps = products();
   const totMap = st.totals || {};
+  attentionReport(state.scene,ps,st,state.journeys);
   renderCategories(totMap);
   const uniq = st.unique_counts || {};
   const fix = st.fixations || {};
@@ -1576,7 +1579,7 @@ function renderReport() {
   const top = ps.reduce((b, q) => (totMap[q.name] || 0) > (totMap[b?.name] || 0) ? q : b, null);
 
   $('#reportKpis').innerHTML = `
-    <div class="kpi"><small>누적 방문객</small><b>${st.total_visitors || 0}명</b></div>
+    <div class="kpi"><small>누적 추적 ID</small><b>${st.total_visitors || 0}개</b></div>
     <div class="kpi"><small>총 응시 시간</small><b>${sumSec.toFixed(1)}초</b></div>
     <div class="kpi"><small>가장 오래 본 영역</small><b>${top && (totMap[top.name] || 0) > 0 ? escape(top.name) : '-'}</b></div>
     <div class="kpi"><small>영역 간 이동</small><b>${(st.transitions || []).reduce((a, b) => a + b.n, 0)}회</b></div>`;
@@ -1646,7 +1649,7 @@ document.querySelectorAll('#tabs button').forEach(b => {
     $('#page-radar').hidden = pg !== 'radar';
     $('#page-report').hidden = pg !== 'report';
     if (pg === 'radar') viewer.resize();
-    if (pg === 'report') renderReport();
+    if (pg === 'report') { renderReport(); $('#page-report').scrollTop=0; }
   };
 });
 

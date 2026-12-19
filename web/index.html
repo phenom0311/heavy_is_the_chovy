@@ -391,6 +391,26 @@
     </div>
 
     <div class="report-kpis" id="reportKpis"></div>
+    <section id="attentionReport" hidden>
+      <div class="heat-column">
+        <div class="sec-h">
+          <h3>시선 분포</h3>
+          <div id="heatOptions" class="rank-mode" role="group" aria-label="시선 분포 표시">
+            <button data-layer="density" aria-pressed="true">히트맵</button>
+            <button data-layer="spots" aria-pressed="false">응시점</button>
+            <button data-layer="image" aria-pressed="false">원본</button>
+          </div>
+        </div>
+        <div id="heatPaper"><canvas id="heatDots" aria-label="전시물 위 응시 위치"></canvas></div>
+        <div class="heat-foot"><span id="heatCount"></span><span>낮음 <i></i> 높음</span></div>
+      </div>
+      <div class="time-column">
+        <div class="sec-h"><h3>영역별 응시 시간</h3><span class="note">전체 응시 시간 중 비율</span></div>
+        <div id="timeShares"></div>
+        <div class="sec-h"><h3>관람객별 응시 비율</h3><span class="note">응시 기록이 있는 최근 5명</span></div>
+        <div id="timePeople"></div>
+      </div>
+    </section>
     <section class="report-pane" id="categoryReport">
       <div class="sec-h"><h3>분류별 관심도</h3><span class="sub">영역에 닿은 총 응시 시간 기준</span></div>
       <div id="kindSummary"></div>
