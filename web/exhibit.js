@@ -1,4 +1,5 @@
 import * as T from 'three';
+import { photoGrid } from './photo-grid.js';
 
 // 갤러리 기본 배치에만 쓰는 인쇄용 포스터. 스캔한 장면은 실제 사진을 쓴다.
 export function artwork(z, index) {
@@ -63,9 +64,11 @@ export function artwork(z, index) {
 export function surface(mesh) {
   const bytes = b64 => Uint8Array.from(atob(b64), c => c.charCodeAt(0)).buffer;
   const geo = new T.BufferGeometry();
-  geo.setAttribute('position', new T.BufferAttribute(new Float32Array(bytes(mesh.xyz)), 3));
-  geo.setAttribute('uv', new T.BufferAttribute(new Float32Array(bytes(mesh.uv)), 2));
-  geo.setIndex(new T.BufferAttribute(new Uint16Array(bytes(mesh.faces)), 1));
+  const xyz=new Float32Array(bytes(mesh.xyz)), uv=new Float32Array(bytes(mesh.uv));
+  const grid=photoGrid(xyz,uv);
+  geo.setAttribute('position', new T.BufferAttribute(grid?.xyz ?? xyz, 3));
+  geo.setAttribute('uv', new T.BufferAttribute(grid?.uv ?? uv, 2));
+  geo.setIndex(new T.BufferAttribute(grid?.faces ?? new Uint16Array(bytes(mesh.faces)), 1));
   const map = new T.TextureLoader().load(mesh.texture);
   map.colorSpace = T.SRGBColorSpace;
   map.anisotropy = 4;
