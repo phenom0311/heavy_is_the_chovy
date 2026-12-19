@@ -118,6 +118,7 @@ export class BoothViewer3D {
     });
     this.controls.enableDamping = true;
     this.controls.addEventListener('start', () => {
+      this.scanReveal = null;
       this.preset = null;
       this.setOrbit(false);
     });
@@ -387,11 +388,11 @@ export class BoothViewer3D {
   }
 
   /** 스캔 직후 원본 포인트 클라우드 미리보기 (OpenCV m: x 오른쪽, y 아래, z 앞) */
-  fitScan() {
+  fitScan(angle=.085) {
     // Fit the measured vertices inside the preview, including narrow phones.
     const geo = this.scanGeometry;
     const center = geo.boundingSphere.center;
-    const axis = new THREE.Vector3(.085,.035,1).normalize();
+    const axis = new THREE.Vector3(Math.sin(angle),.075,Math.cos(angle)).normalize();
     const right = new THREE.Vector3().crossVectors(this.camera.up,axis).normalize();
     const up = new THREE.Vector3().crossVectors(axis,right);
     const tan = Math.tan(THREE.MathUtils.degToRad(this.camera.fov*.5));
@@ -410,7 +411,8 @@ export class BoothViewer3D {
     this.controls.update();
   }
 
-  setRawCloud(d) {
+  setRawCloud(d, pointsOnly=false, reveal=false) {
+    this.scanReveal = null;
     this.scanGeometry = null;
     this._clear(this.cloudGroup);
     this._clear(this.zoneGroup);
@@ -418,12 +420,12 @@ export class BoothViewer3D {
     this._clear(this.envGroup);
     this._clear(this.heatGroup);
     this._clear(this.peopleGroup);
-    if (d.mesh) {
+    if (d.mesh && !pointsOnly) {
       const model = surface(d.mesh);
       this.cloudGroup.add(model);
       model.geometry.computeBoundingSphere();
       this.scanGeometry = model.geometry;
-      this.fitScan();
+      this.startScanView(reveal);
       return;
     }
     if (!d?.p?.length) return;
@@ -442,10 +444,36 @@ export class BoothViewer3D {
     geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
     geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
     geo.computeBoundingSphere();
-    const mat = makeSoftSplatMaterial(5.4);
+    const mat = makeSoftSplatMaterial(8.5,1);
     this.cloudGroup.add(new THREE.Points(geo, mat));
     this.scanGeometry = geo;
-    this.fitScan();
+    this.startScanView(reveal);
+  }
+
+  startScanView(reveal) {
+    this.scanReveal = reveal && !this.reduced.matches ? performance.now() : null;
+    this.fitScan(this.scanReveal===null ? .085 : -.36);
+  }
+
+  _easel({x,y,d,w,h}) {
+    const base=y-h/2;
+    const part=(width,height,depth,px,py,pd,color)=>{
+      const obj=new THREE.Mesh(new THREE.BoxGeometry(width,height,depth),
+        new THREE.MeshBasicMaterial({color}));
+      obj.position.set(px,py,pd);
+      this.envGroup.add(obj);
+      return obj;
+    };
+    part(w+.65,h+.65,1.2,x,y,d-1.05,0xaaa9a2);
+    part(w*.8,1.6,5,x,base-.55,d-1,0x343631);
+    const start=new THREE.Vector3(x,base+19,d-5);
+    for(const [dx,dz] of [[-w*.39,8],[w*.39,8],[0,-w*.54]]) {
+      const foot=new THREE.Vector3(x+dx,this.floorY,d+dz);
+      const center=foot.clone().lerp(start,.5);
+      const rod=part(2.3,start.distanceTo(foot),2.3,center.x,center.y,center.z,0x373935);
+      rod.quaternion.setFromUnitVectors(new THREE.Vector3(0,1,0),start.clone().sub(foot).normalize());
+      part(3.1,2.8,3.1,foot.x,this.floorY+1.4,foot.z,0x232420);
+    }
   }
 
   _partition(parent,width,bottom,top) {
@@ -795,6 +823,11 @@ export class BoothViewer3D {
     this.lastTime=t;
     this._motion(this.reduced.matches ? 0 : t, this.reduced.matches ? 1 : 1-Math.exp(-dt*17),dt);
     if(this.autoRotate) this._orbit(dt);
+    if(this.scanReveal!=null && this.scanGeometry) {
+      const p=Math.min(1,(performance.now()-this.scanReveal)/3200);
+      this.fitScan(.085-.445*Math.cos(p*Math.PI*1.5)*(1-p*p));
+      if(p===1) this.scanReveal=null;
+    }
     this.controls.update(dt);
     this.renderer.render(this.scene, this.camera);
   }

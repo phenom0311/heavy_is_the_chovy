@@ -18,6 +18,16 @@ else:
 
 
 class AreaTests(unittest.TestCase):
+    def test_lasso_keeps_notch_and_rejects_bad_strokes(self):
+        path = [[2, 2], [20, 2], [20, 10], [10, 10], [10, 20], [2, 20]]
+        m = area_tools.lasso_mask(path, (24, 24))
+        self.assertTrue(m[16, 6] and m[6, 16])
+        self.assertFalse(m[16, 16] or m[0, 0])
+        for bad in (None, path[:2], path*350, path+[[24, 1]], path+[[0, np.nan]],
+                    [[1, 1], [2, 2], [3, 3]], path+[['x', 12]]):
+            with self.assertRaises(ValueError):
+                area_tools.lasso_mask(bad, (24, 24))
+
     def test_class_names(self):
         self.assertEqual(area_tools.categories_for_save(None, 4), [])
         self.assertEqual(area_tools.categories_for_save([" 작품 ", "작품"], 2), ["작품", "작품"])

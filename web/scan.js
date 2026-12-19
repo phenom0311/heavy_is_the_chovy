@@ -41,35 +41,65 @@ async function runPreset(preset) {
 $('#quickDeskBtn').onclick = () => runPreset('desk2');
 $('#quickBoothBtn').onclick = () => runPreset('booth4');
 
-function setView(v) {
-  document.querySelectorAll('#viewSeg button').forEach(b => b.classList.toggle('on', b.dataset.v === v));
-  const is3 = v === '3d';
+function setView(v, reveal=false) {
+  const cloud=data?.cloud, info=data?.capture;
+  const multiple=info?.used>1;
+  const points=$('[data-v="points"]');
+  points.hidden=!cloud?.p?.length;
+  points.textContent=multiple?'전체 시점':'공간 점군';
+  $('[data-v="3d"]').hidden=!cloud?.mesh;
+  if(v==='3d' && !cloud?.mesh) v='points';
+  if(v==='points' && points.hidden) v='photo';
+  document.querySelectorAll('#viewSeg button').forEach(b => {
+    b.classList.toggle('on', b.dataset.v === v);
+    b.setAttribute('aria-pressed',String(b.dataset.v===v));
+  });
+  const is3 = v !== 'photo';
   $('#scanCloud').hidden = !is3;
   $('#photoWrap').hidden = is3;
   $('#cloudCap').hidden = !is3;
-  if (is3 && data?.cloud) {
-    if(!scan3d) scan3d=new BoothViewer3D($('#scanCloud'));
-    scan3d.resize();
-    if(scan3d.raw !== data.cloud) {
-      scan3d.setRawCloud(data.cloud);
-      scan3d.raw=data.cloud;
+  $('#scanNext').hidden=!is3;
+  $('#scanNext').textContent=data?.camera?'영역 편집 →':'웹캠 위치 지정 →';
+  if (is3 && cloud) {
+    try {
+      if(!scan3d) scan3d=new BoothViewer3D($('#scanCloud'));
+      scan3d.resize();
+      if(scan3d.raw !== cloud || scan3d.mode!==v) {
+        scan3d.setRawCloud(cloud,v==='points',reveal);
+        scan3d.raw=cloud;
+        scan3d.mode=v;
+      }
+    } catch {
+      setView('photo');
+      status('3D 화면을 열 수 없어 사진에서 계속합니다. 브라우저의 그래픽 가속을 확인하세요.');
+      return;
     }
+    $('#cloudCap b').textContent=(data.mode || 'MoGe-2')+' · '+(info?.used || 1)+'장 사용';
+    $('#cloudCap span').textContent=v==='points'
+      ? (multiple?'여러 화면을 합친 ':'')+'3D 점 '+(cloud.p.length/3).toLocaleString()+'개'
+      : '기준 사진을 입힌 표면 · 빈 곳은 보간';
+    $('#pickNote').textContent=data.camera?'영역 편집을 눌러 범위를 조절하세요.':'복원 결과를 확인한 뒤 웹캠 위치 지정을 누르세요.';
+  } else if(data) {
+    $('#pickNote').textContent=photoNote(data);
+    paint();
   }
   hint();
 }
 
 document.querySelectorAll('#viewSeg button').forEach(b => { b.onclick = () => setView(b.dataset.v); });
+$('#scanNext').onclick=()=>setView('photo');
 
 const stepK = d => !d.camera ? 1 : !(d.zones || []).length ? 2 : 3;
 
 function hint() {
   if (!data) return;
   const is3 = !$('#scanCloud').hidden;
-  if (is3) { $('#scanHint').textContent = '3D 미리보기 (드래그 회전 · 휠 확대)'; return; }
+  if (is3) { $('#scanHint').textContent = '드래그로 회전 · 휠로 확대'; return; }
   const map = {
     camera: '1단계: 사진에서 웹캠(정면 카메라) 위치를 클릭하세요',
     sam_poster: '대상을 클릭해 추가 · 표시된 영역을 클릭해 분류 수정',
     box: '대상을 둘러싸도록 드래그하세요',
+    lasso: '윤곽을 따라 드래그 · 놓으면 닫기 · Esc로 취소',
     extra_cam: '추가 카메라(CAM1+) 위치를 클릭하세요',
     stand: '관람객이 서는 바닥 위치를 클릭하세요',
     poster: '포스터 가운데를 왼쪽부터 클릭하세요',
@@ -164,7 +194,7 @@ function editZones(zs) {
     });
     row.querySelector('.redraw').onclick=()=>{
       if(busy) return;
-      setPick('box');
+      setPick(pick==='lasso' || z.kind==='영역(올가미)'?'lasso':'box');
       editing=i;
       setView('photo');
       paint(z);
@@ -188,12 +218,22 @@ function editZones(zs) {
 
 function show(d) {
   editing=null;
+  if(d.views) {
+    $('#scanViews').hidden=d.views.length<2;
+    $('#viewStrip').replaceChildren(...d.views.map((src,i)=>{
+      const image=new Image();
+      image.src=src;
+      image.alt=i?'추가 시점 '+i:'기준 사진';
+      return image;
+    }));
+  }
   data = { ...data, ...d };
   d = data;
   $('#drop').hidden = true;
   $('.scan-side').hidden=false;
   $('#scanView').hidden = false;
   $('#scanImg').src = d.image;
+  $('[data-k="lasso"]').hidden=!d.lasso;
   const zs = d.zones || [];
   editZones(zs);
   const info=d.capture;
@@ -232,30 +272,46 @@ function show(d) {
   const k = stepK(d);
   stepTo(k);
   if (k >= 2 && pick === 'camera') setPick('sam_poster');
-  $('#pickNote').textContent = !d.camera
-    ? '1단계: 먼저 사진 속 웹캠(카메라) 위치를 클릭하세요.'
-    : !zs.length
-      ? '자동 분류를 누르거나, 사진에서 대상을 클릭하세요.'
-      : `영역 ${zs.length}개 · 분류를 직접 입력하거나 여러 개를 체크해 한 번에 바꾸세요.`;
+  $('#pickNote').textContent = photoNote(d);
   hint();
 }
 
+function photoNote(d) {
+  return !d.camera
+    ? '1단계: 먼저 사진 속 웹캠(카메라) 위치를 클릭하세요.'
+    : !d.zones.length
+      ? '자동 분류를 누르거나, 사진에서 대상을 클릭하세요.'
+      : `영역 ${d.zones.length}개 · 분류를 직접 입력하거나 여러 개를 체크해 한 번에 바꾸세요.`;
+}
+
 document.addEventListener('keydown',e=>{
-  if(e.key==='Escape' && editing!==null && !busy) setPick('sam_poster');
+  if(e.key!=='Escape' || busy) return;
+  if(dragBox) { dragBox=null; paint(); hint(); }
+  else if(editing!==null || pick==='lasso') setPick('sam_poster');
 });
 
-function setPick(k) {
-  editing=null;
+function setPick(k, keepEdit=false) {
+  if(!keepEdit) editing=null;
   dragBox=null;
   paint();
   pick = k;
+  $('.snap-control').hidden=k==='lasso';
+  $('#lassoNote').hidden=k!=='lasso';
   document.querySelectorAll('#pickSeg button, #pickSegAdv button').forEach(b => b.classList.toggle('on', b.dataset.k === k));
   hint();
 }
 
 document.querySelectorAll('#pickSeg button, #pickSegAdv button').forEach(b => {
   b.onclick = () => {
-    setPick(b.dataset.k);
+    if(busy) return;
+    const draw=['box','lasso'].includes(b.dataset.k);
+    if(draw && !data?.camera) {
+      setPick('camera');
+      if(data) setView('photo');
+      status('먼저 사진에서 웹캠 위치를 클릭하세요.');
+      return;
+    }
+    setPick(b.dataset.k,draw);
     if (data) setView('photo');
   };
 });
@@ -317,11 +373,10 @@ async function upload(files) {
     zoneKinds.clear();
     setPick('camera');
     show(d);
-    setView('photo');
-    if (d.cloud) {
-      $('#cloudCap').innerHTML = `<b>${d.mode || 'MoGe-2'} 3D 복원</b><span>${d.cloud.mesh ? '사진을 입힌 깊이 메쉬' : (d.cloud.c.length / 3).toLocaleString()+'개 점'}</span>`;
-    }
     status(d.msg || '3D 복원 완료');
+    const scan3D=files.length>1 || d.capture?.sampled>1 ||
+      [...files].some(f=>f.type.startsWith('video/') || /\.(mp4|mov|avi|mkv|webm|m4v)$/i.test(f.name));
+    setView(scan3D?'3d':'photo',scan3D);
   } catch (err) {
     status(err instanceof TypeError && err.message==='Failed to fetch'
       ? '서버에 연결할 수 없습니다. 실행 상태를 확인하고 같은 파일을 다시 선택하세요.' : err.message);
@@ -383,7 +438,7 @@ function paint(zone, path) {
     for(let i=1;i<p.length;i++) ctx.lineTo(...p[i]);
     ctx.closePath();
     ctx.fillStyle='rgba(255,236,156,.28)';
-    ctx.fill();
+    ctx.fill('evenodd');
     ctx.lineJoin='round';
     ctx.lineWidth=4*unit;
     ctx.strokeStyle='#181c1d';
@@ -398,7 +453,7 @@ function paint(zone, path) {
   if(path) outline(path);
   if(dragBox) {
     const {x0,y0,x1,y1}=dragBox;
-    outline([[x0,y0],[x1,y0],[x1,y1],[x0,y1]]);
+    outline(dragBox.points || [[x0,y0],[x1,y0],[x1,y1],[x0,y1]]);
   }
 }
 
@@ -411,9 +466,10 @@ $('#snapChk').onchange=()=>{ paint(); hint(); };
 new ResizeObserver(()=>paint()).observe($('#scanImg'));
 
 $('#scanImg').onpointerdown = e => {
-  if (!data || busy || pick!=='box') return;
+  if (!data || busy || !['box','lasso'].includes(pick) || e.button!==0 || !e.isPrimary) return;
   const [x,y]=imgCoords(e);
-  dragBox={x0:x,y0:y,x1:x,y1:y,snap:snapOn(e)};
+  dragBox={x0:x,y0:y,x1:x,y1:y,snap:snapOn(e),pointer:e.pointerId};
+  if(pick==='lasso') dragBox.points=[[x,y]];
   $('#scanImg').setPointerCapture(e.pointerId);
   paint();
 };
@@ -421,7 +477,16 @@ $('#scanImg').onpointerdown = e => {
 $('#scanImg').onpointermove = e => {
   if(!data || busy) return;
   const [x,y]=imgCoords(e);
-  if (dragBox) { dragBox.x1=x; dragBox.y1=y; paint(); return; }
+  if (dragBox) {
+    if(dragBox.pointer!==e.pointerId) return;
+    if(dragBox.points) {
+      const [a,b]=dragBox.points.at(-1);
+      if(Math.hypot(x-a,y-b)<1.5) return;
+      if(dragBox.points.length>=2047) dragBox.points=dragBox.points.filter((_,i)=>i%2===0);
+      dragBox.points.push([x,y]);
+    }
+    dragBox.x1=x; dragBox.y1=y; paint(); return;
+  }
   if(pick!=='sam_poster') return;
   const match=target(e,x,y);
   paint(match?.zone,match?.path);
@@ -430,10 +495,12 @@ $('#scanImg').onpointermove = e => {
   else hint();
 };
 
-$('#scanImg').onpointercancel = () => { dragBox=null; paint(); };
+$('#scanImg').onpointercancel = $('#scanImg').onlostpointercapture = e => {
+  if(dragBox?.pointer===e.pointerId) { dragBox=null; paint(); }
+};
 
 $('#scanImg').onpointerup = async e => {
-  if (!data || busy || e.button!==0) return;
+  if (!data || busy || e.button!==0 || !e.isPrimary) return;
   const [x,y]=imgCoords(e);
   const match=target(e,x,y);
   if(match?.zone) {
@@ -444,12 +511,18 @@ $('#scanImg').onpointerup = async e => {
     return;
   }
   let payload={kind:pick,x,y};
-  if (pick==='box') {
+  if (pick==='box' || pick==='lasso') {
     const box=dragBox;
+    if(!box || box.pointer!==e.pointerId) return;
     dragBox=null;
     paint();
-    if(!box || Math.abs(x-box.x0)<8 || Math.abs(y-box.y0)<8) return;
-    payload={kind:'box', ...box, x1:x,y1:y,replace:editing,snap:box.snap && snapOn(e)};
+    if(box.points) {
+      if(box.points.length<3) { status('윤곽을 따라 조금 더 길게 드래그하세요.'); return; }
+      payload={kind:'lasso',points:[...box.points,[x,y]],replace:editing};
+    } else {
+      if(Math.abs(x-box.x0)<8 || Math.abs(y-box.y0)<8) return;
+      payload={kind:'box',x0:box.x0,y0:box.y0,x1:x,y1:y,replace:editing,snap:box.snap && snapOn(e)};
+    }
   } else if (match) payload={kind:'box', ...match.box, snap:true};
   if (pick==='camera' && data.zones.length && !confirm('카메라를 옮기면 현재 영역이 지워집니다. 계속할까요?')) return;
   busy=true;
@@ -465,7 +538,7 @@ $('#scanImg').onpointerup = async e => {
       setPick('sam_poster');
     }
     show(d);
-    const added=idx==null && ['sam_poster','box'].includes(payload.kind);
+    const added=idx==null && ['sam_poster','box','lasso'].includes(payload.kind);
     if(added) $('#zoneList').scrollTop=$('#zoneList').scrollHeight;
     status(d.msg || (added?'영역을 추가했습니다. 이름과 분류를 확인하세요.':$('#pickNote').textContent));
   } catch(err) { status(err.message); }

@@ -126,16 +126,22 @@
       </div>
       <div class="hint mono" id="scanHint"></div>
       <div class="seg view-seg" id="viewSeg">
+        <button data-v="3d">3D 표면</button>
+        <button data-v="points">공간 점군</button>
         <button data-v="photo" class="on">사진에서 지정</button>
-        <button data-v="3d">3D 미리보기</button>
       </div>
-      <div class="cloud-cap" id="cloudCap"></div>
+      <div class="cloud-cap" id="cloudCap"><b></b><span></span></div>
+      <button class="primary scan-next" id="scanNext" hidden>웹캠 위치 지정 →</button>
       <p role="status" class="status" id="scanStatus"></p>
       <button class="mini reupload-btn" id="reuploadBtn">다른 파일 선택</button>
     </div>
   </section>
 
   <aside class="rail scan-side">
+    <section id="scanViews" class="rail-sec" hidden>
+      <div class="sec-h"><h3>복원에 사용한 화면</h3><small>첫 칸이 기준 사진</small></div>
+      <div id="viewStrip"></div>
+    </section>
     <div class="rail-sec">
       <div class="sec-h">
         <h3>관심 영역 찾기</h3>
@@ -150,8 +156,10 @@
         <button data-k="camera" class="on">카메라 위치</button>
         <button data-k="sam_poster">대상 클릭</button>
         <button data-k="box">박스 그리기</button>
+        <button data-k="lasso" hidden>올가미</button>
       </div>
       <label class="snap-control"><input id="snapChk" type="checkbox" checked> 자석으로 윤곽 맞추기 <small>Alt로 잠시 끄기</small></label>
+      <p class="note" id="lassoNote" hidden>드래그한 선을 놓으면 자동으로 닫힙니다. 시선 판정에는 선택한 범위의 3D 사각형을 씁니다.</p>
       <p class="note capture-advice" id="captureAdvice"></p>
       <p class="note guide-box" id="pickNote">먼저 사진에서 웹캠(정면 카메라) 위치를 한 번 클릭하세요.</p>
     </div>

@@ -213,6 +213,7 @@ def view(st: dict, extra: dict | None = None) -> dict:
         "h": img.shape[0],
         "zones": zone_list(st),
         "categories": area_labels.CATEGORIES,
+        "lasso": True,
         "capture": st.get("capture"),
         "camera": st.get("origin_px"),
         "stand": st.get("stand_px"),
@@ -291,6 +292,7 @@ def _restore_scan(files, progress=None):
     device = scan.DEVICE
     mode = "MoGe-2"
     notice = ""
+    thumbnails = []
     has_video = False
     capture = {"sampled": 1, "used": 1, "reference": 1, "advice": "사진 한 장의 깊이는 추정치입니다. 실제 너비로 크기를 맞춰 주세요."}
     with tempfile.TemporaryDirectory(prefix="eyeview_scan_") as tmp:
@@ -356,6 +358,12 @@ def _restore_scan(files, progress=None):
                 capture.update(used=1, advice=f"{cause} · 기준 화면 한 장을 사용했습니다. 실제 너비로 크기를 맞춰 주세요.")
                 notice = f"{cause} · "
                 print(f"[scan] VGGT fallback ({type(exc).__name__}): {exc}", flush=True)
+        if st is not None:
+            # Only the actual model inputs. Never write these small previews to a scene.
+            for path in paths:
+                with Image.open(path) as image:
+                    image.thumbnail((128, 96))
+                    thumbnails.append(jpeg_url(np.asarray(image.convert("RGB")), q=78))
         if st is None:
             low_memory = device == "cuda" and multiview.gpu_memory()[0] < 2 * 1024**3
             if not low_memory:
@@ -381,6 +389,7 @@ def _restore_scan(files, progress=None):
     result = view(st, {
         "cloud": {**(cloud(st) or {}), "mesh": web_scene.depth_mesh(st, booth=False)},
         "mode": mode,
+        "views": thumbnails,
         "guides": area_tools.guides(st["img"]),
         "device": device,
     })
@@ -522,20 +531,29 @@ def _scan_point(p):
             if st["frame"] is None:
                 raise HTTPException(400, "카메라 자리를 먼저 찍어주세요.")
             _add_sam_poster(st, int(p["x"]), int(p["y"]))
-        elif kind == "box":
+        elif kind in ("box", "lasso"):
             if st["frame"] is None:
                 raise HTTPException(400, "카메라 자리를 먼저 찍어주세요.")
             replace = p.get("replace")
             if replace is not None and (type(replace) is not int or not 0 <= replace < len(st["objects"])):
                 raise HTTPException(400, "수정할 영역을 다시 선택하세요.")
-            obj = _add_box_poster(st, int(p["x0"]), int(p["y0"]), int(p["x1"]), int(p["y1"]),
-                                  snap=p.get("snap") is True)
+            if kind == "lasso":
+                mask = area_tools.lasso_mask(p.get("points"), st["valid"].shape)
+                size = A().summarize(st, mask, poster=True)
+                if size is None:
+                    raise ValueError("올가미 안의 깊이 정보가 부족합니다. 범위를 넓혀 주세요.")
+                obj = _manual_area(st, mask, size, "영역(올가미)")
+            else:
+                obj = _add_box_poster(st, int(p["x0"]), int(p["y0"]), int(p["x1"]), int(p["y1"]),
+                                      snap=p.get("snap") is True)
             if replace is not None:
                 original = st["objects"][replace]
                 obj["name"] = original["name"]
                 obj["category"] = original.get("category", "안내물" if original.get("kind", "").startswith("포스터") else area_labels.UNKNOWN)
                 st["objects"][replace] = st["objects"].pop()
-            msg = "자석으로 윤곽에 맞췄습니다." if obj["kind"] == "영역(자석)" else "그린 사각형을 그대로 사용합니다."
+            msg = {"영역(자석)": "자석으로 윤곽에 맞췄습니다.",
+                   "영역(올가미)": "올가미로 선택했습니다. 시선은 선택 영역에서 계산한 3D 사각형으로 판정합니다.",
+                   "영역(박스)": "그린 사각형을 그대로 사용합니다."}[obj["kind"]]
             return view(st, {"msg": msg})
         elif kind == "poster":
             if st["frame"] is None:

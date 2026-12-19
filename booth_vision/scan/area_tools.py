@@ -3,6 +3,21 @@ import cv2
 import numpy as np
 
 
+def lasso_mask(points, shape):
+    """Close a freehand stroke in image coordinates, preserving concavities."""
+    if not isinstance(points, list) or not 3 <= len(points) <= 2048:
+        raise ValueError("대상 둘레를 따라 올가미를 다시 그려 주세요.")
+    h, w = shape
+    if any(not isinstance(p, list) or len(p) != 2 or
+           any(type(t) not in (int, float) for t in p) or
+           not (0 <= p[0] < w and 0 <= p[1] < h) for p in points):
+        raise ValueError("사진 범위 안에서 올가미를 그려 주세요.")
+    path = np.rint(points).astype(np.int32).clip([0, 0], [w-1, h-1]).astype(np.int32)
+    if cv2.contourArea(path) < 48:
+        raise ValueError("조금 더 넓게 대상을 둘러싸 주세요.")
+    return cv2.fillPoly(np.zeros(shape, np.uint8), [path], 1).astype(bool)
+
+
 def categories_for_save(values, count):
     if values is None:
         return []
