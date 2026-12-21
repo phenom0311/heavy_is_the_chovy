@@ -1,0 +1,10 @@
+ws ws://127.0.0.1:9333/devtools/page/F42091104C29EBB4F76CBAA29E0E8852
+sim True
+multi 1인 모드
+auto 시연 중지
+saved SIM_0.png
+saved SIM_1.png
+saved SIM_2.png
+report True
+saved REPORT.png
+done

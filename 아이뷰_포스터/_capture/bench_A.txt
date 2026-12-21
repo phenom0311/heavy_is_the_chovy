@@ -1,0 +1,4 @@
+Median 0.5s angular RMS=1.58deg (includes motion)
+CUDA=True frames=279 fps=58.74 detected=279 IDs=1 peak=1 step RMS=1.47deg
+Equal-time proxy only: n=169 hit=61.5% center=5.56deg step RMS=0.57deg @30.0Hz
+Stable visits: ['1', '2'] reference: [1, 2]
