@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="ko"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AIView · 보고서 검증</title>
+<link rel="stylesheet" href="/style.css">
+<style>
+body{overflow:auto;background:var(--panel);padding:5vw;color:var(--txt)}
+main.report-hero{display:flex;overflow:visible;flex:none;max-width:940px}
+article p{line-height:1.7;margin:6px 0 20px} h4{margin:0}
+summary{font-size:20px;font-weight:700} .ctrl-grp{flex-wrap:wrap}
+</style></head>
+<body><main class="report-hero">
+<section><h1>AIView · 보고서 검증</h1>
+<p>합성 데이터 전용 · 카메라와 영상 모델을 사용하지 않습니다.</p>
+<p>사례를 선택하면 관측부터 저장까지 실행됩니다. 다인 사례에서는 두 ID가 동시에 나타나고 한 ID가 이탈한 뒤 돌아옵니다.</p>
+<div class="ctrl-grp"><button class="primary">다인 · 재등장</button><button>한 영역 집중</button><button>동률</button><button>방문객 없음</button><button>재응시 · 짧은 시선</button></div>
+</section>
+<div id="reportKpis" hidden></div>
+</main>
+<script type="module">
+import {VisitLog} from '/visits.js';
+import {begin,collect,finish} from '/report/panel.mjs';
+const zones=[{name:'수분 크림'},{name:'선 세럼'},{name:'클렌저'}];
+const [a,b,c]=zones.map(z=>z.name);
+const hit=(id,looking_at,dwell)=>({id,looking_at,dwell,gaze_state:'FIXATION',ang_err:0});
+document.querySelectorAll('section button').forEach((button,i)=>button.onclick=()=>{
+  begin(zones,'합성 · '+button.textContent);
+  const visits=new VisitLog(null,zones);
+  if(i===4) {
+    // V1 returns to A. V2 briefly crosses B. V3 never looks at an area.
+    const dwell=[{},{}];
+    for(let k=0;k<30;k++) {
+      const people=[k<10||k>=20?a:b,k===10?b:a].map((name,j)=>{
+        dwell[j][name]=Math.round((dwell[j][name]||0)*10+1)/10;
+        return hit(j+1,name,dwell[j]);
+      });
+      people.push(hit(3,null,{}));
+      visits.observe(people,k/10,.1);
+      collect(people,k/10,visits);
+    }
+    return finish({total_visitors:3,totals:{[a]:4.9,[b]:1.1},unique_counts:{[a]:2,[b]:1},
+      fixations:{[a]:4,[b]:2},transitions:[{from:a,to:b,n:2},{from:b,to:a,n:2}]});
+  }
+  const duration=i===2?2:4;
+  const ticks=i===3?10:i===1?20:duration*10+30;
+  for(let k=0;k<ticks;k++) {
+    const people=[];
+    if(i!==3 && k<20) people.push(hit(1,a,{[a]:(k+1)/10}));
+    if(i===0 || i===2) {
+      if(k<duration*10) people.push(hit(2,b,{[b]:(k+1)/10}));
+      if(k>=duration*10+10) people.push(hit(1,c,{[a]:2,[c]:(k-duration*10-9)/10}));
+    }
+    visits.observe(people,k/10,.1);
+    collect(people,k/10,visits);
+  }
+  if(i===3) return finish({total_visitors:0});
+  if(i===1) return finish({total_visitors:1,totals:{[a]:2},unique_counts:{[a]:1},fixations:{[a]:1}});
+  const counts={[a]:1,[b]:1,[c]:1};
+  return finish({total_visitors:2,totals:{[a]:2,[b]:duration,[c]:2},
+    unique_counts:counts,fixations:counts,transitions:[{from:a,to:c,n:1}]});
+});
+</script></body></html>
